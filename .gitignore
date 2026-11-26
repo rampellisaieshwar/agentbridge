@@ -1,0 +1,17 @@
+
+# not reviewed for publishing
+# optional voice add-on (ab voice-setup)
+*.db
+*.db-*
+*.egg-info/
+.DS_Store
+.ab-test/
+.env
+.venv/
+__pycache__/
+build/
+dist/
+logs/
+models/
+run/
+use case.pdf

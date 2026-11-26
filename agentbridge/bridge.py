@@ -1,0 +1,1557 @@
+#!/usr/bin/env python3
+"""AgentBridge server.
+
+Transport (AB_TRANSPORT, default telegram when TELEGRAM_BOT_TOKEN is set):
+  telegram: long polls the Bot API. Outbound HTTPS only: no public port, no ngrok.
+            Only one paired private chat is obeyed (TELEGRAM_CHAT_ID, or /pair).
+  whatsapp: Meta Cloud API. Adds a public port with /webhook only, for ngrok.
+
+hook port: /hook, bound to 127.0.0.1, token protected. ngrok forwards to
+           localhost, so "localhost only" alone would not protect it.
+"""
+import asyncio
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import time
+
+import httpx
+from .httpserver import App, HTTPException, JSONResponse, PlainTextResponse, Request, serve as http_serve
+
+from . import config, policy
+from .drivers import terminal as tmuxctl
+
+log = logging.getLogger("agentbridge")
+config.load_env()
+APP_SECRET = os.environ.get("WHATSAPP_APP_SECRET", "")
+VERIFY_TOKEN = os.environ.get("WHATSAPP_VERIFY_TOKEN", "")
+WA_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
+WA_PHONE_ID = os.environ.get("WHATSAPP_PHONE_ID", "")
+MY_NUMBER = re.sub(r"\D", "", os.environ.get("MY_WHATSAPP_NUMBER", ""))
+GRAPH_BASE = os.environ.get("AB_GRAPH_BASE", "https://graph.facebook.com/v25.0")
+TEMPLATE = os.environ.get("WHATSAPP_TEMPLATE", "")
+TG_TOKEN = config.get_token()  # environment, then Keychain, then config.env
+TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TG_BASE = os.environ.get("AB_TG_BASE", "https://api.telegram.org")
+TG_POLL = int(os.environ.get("AB_TG_POLL", "50"))
+TG_ERROR_WAIT = float(os.environ.get("AB_TG_ERROR_WAIT", "10"))   # after a failed poll
+TG_AUTH_WAIT = float(os.environ.get("AB_TG_AUTH_WAIT", "60"))     # after "bad token" (401)
+TRANSPORT = os.environ.get("AB_TRANSPORT") or ("telegram" if TG_TOKEN else "whatsapp")
+PAIR_TRIES = 5
+PUBLIC_PORT = int(os.environ.get("AB_PUBLIC_PORT", "8787"))
+HOOK_PORT = int(os.environ.get("AB_HOOK_PORT", "8788"))
+RUN_DIR = config.RUN_DIR
+DB_PATH = config.DB_PATH
+APPROVAL_TTL = int(os.environ.get("AB_APPROVAL_TTL", "600"))
+MAX_MESSAGE_AGE = 300
+WINDOW_24H = 23.5 * 3600
+LOG_CAP = 3000
+BODY_CAP = 3800
+
+DB = None
+HOOK_TOKEN = ""
+WAITERS = {}
+WAKE = asyncio.Event()
+SCHEMA = """
+create table if not exists sessions(name text primary key, cwd text, last_event text, last_t real);
+create table if not exists events(id integer primary key, t real, session text, event text, detail text);
+create table if not exists outbox(id integer primary key, body text, status text default 'queued',
+    attempts integer default 0, next_try real default 0, last_error text, created real);
+create table if not exists approvals(id text primary key, session text, tool text, digest text,
+    expires real, status text default 'pending', created real);
+create table if not exists seen_msg_ids(id text primary key, t real);
+create table if not exists queued(id integer primary key, session text, body text);
+create table if not exists kv(k text primary key, v text);
+create table if not exists msg_sessions(message_id integer primary key, session text, t real);
+"""
+
+REDACTIONS = [
+    (re.compile(r"\b(sk|pk|rk)[-_][A-Za-z0-9_-]{16,}"), "[key]"),
+    (re.compile(r"\b(ghp|gho|ghs|ghu)_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}"), "[key]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[key]"),
+    (re.compile(r"\bxox[a-z]-[A-Za-z0-9-]{10,}"), "[key]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+"), "[jwt]"),
+    (re.compile(r"(?i)\bbearer\s+\S+"), "Bearer [redacted]"),
+    (re.compile(r"(?im)^(\s*(?:export\s+)?[A-Z][A-Z0-9_]*\s*=\s*).+$"), r"\1[redacted]"),
+    (re.compile(r"(?i)\b([\w-]*(?:key|token|secret|passw(?:or)?d|pwd)[\w-]*\s*[=:]\s*)\S+"), r"\1[redacted]"),
+    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "[hex]"),
+]
+BLOB = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+
+
+def _blob(m):
+    """Long random-looking strings are secrets; long paths are not. Judge each path segment:
+    32+ chars mixing digits, upper and lower case looks like a key."""
+    def secret(seg):
+        return (len(seg) >= 32 and re.search(r"\d", seg) and re.search(r"[a-z]", seg)
+                and re.search(r"[A-Z]", seg))
+    return "/".join("[blob]" if secret(seg) else seg for seg in m.group(0).split("/"))
+
+
+def redact(text):
+    for pattern, replacement in REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return BLOB.sub(_blob, text)
+
+
+# ---- long replies and formatting ---------------------------------------------
+
+PART = 3300      # raw characters per Telegram message; HTML escaping needs headroom below 4096
+MAX_PARTS = 4    # longer than this: first part + the whole reply as a file
+
+
+def split_message(text, limit=PART):
+    """Cut at paragraph, then line, then word breaks. A code block cut in two is closed at
+    the end of one part and reopened at the start of the next, so each part renders alone."""
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(text[:cut].rstrip())
+        text = text[cut:].lstrip("\n ")
+    parts.append(text)
+    out, reopen = [], None
+    for part in parts:
+        if reopen is not None:
+            part = reopen + "\n" + part
+        fences = re.findall(r"^\s*```(\S*)", part, re.M)
+        if len(fences) % 2:
+            part, reopen = part + "\n```", "```" + fences[-1]
+        else:
+            reopen = None
+        out.append(part)
+    return out
+
+
+def md_to_html(md):
+    """Claude's Markdown -> Telegram HTML: code blocks, inline code, bold, headings, bullets.
+    Anything Telegram rejects is resent as plain text, so this only has to be usually right."""
+    out = []
+    for seg in re.split(r"(^\s*```[^\n]*\n.*?^\s*```\s*$)", md, flags=re.S | re.M):
+        block = re.match(r"\s*```[^\n]*\n(.*?)^\s*```\s*$", seg, re.S | re.M)
+        if block:
+            out.append("<pre>" + html.escape(block[1].rstrip("\n"), quote=False) + "</pre>")
+            continue
+        codes = []
+
+        def keep(m):
+            codes.append(m[1])
+            return f"\x00{len(codes) - 1}\x00"
+        s = re.sub(r"`([^`\n]+)`", keep, seg)
+        s = html.escape(s, quote=False)
+        s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+        s = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", s)
+        s = re.sub(r"(?m)^(\s*)[-*]\s+", r"\1• ", s)
+        s = re.sub(r"\x00(\d+)\x00", lambda m: "<code>" + html.escape(codes[int(m[1])], quote=False)
+                   + "</code>", s)
+        out.append(s)
+    return "".join(out)
+
+
+def say_reply(session, label, text):
+    """Claude's whole reply, never cut. Redacted BEFORE splitting, so no secret is ever
+    split across two parts where neither half would match."""
+    text = redact((text or "").strip()) or "(no text)"
+    parts = split_message(text)
+    if len(parts) > MAX_PARTS:
+        say(f"[{session}] {label} (long reply: start below, full text in the file):\n{parts[0]}", fmt="md")
+        say_doc(f"{session}-reply-{time.strftime('%H%M%S')}.md", text, f"[{session}] full reply")
+        return
+    for i, part in enumerate(parts, 1):
+        count = f" ({i}/{len(parts)})" if len(parts) > 1 else ""
+        say(f"[{session}] {label}{count}:\n{part}", fmt="md")
+
+
+def tail(text, n):
+    return text if len(text) <= n else "…" + text[-n:]
+
+
+def kv_get(key, default=""):
+    row = DB.execute("select v from kv where k=?", (key,)).fetchone()
+    return row["v"] if row else default
+
+
+def kv_set(key, value):
+    DB.execute("insert into kv values(?,?) on conflict(k) do update set v=excluded.v", (key, str(value)))
+
+
+def note(text):
+    """A status event (sent, ended, locked...): one silent italic line on Telegram."""
+    say(text, fmt="note")
+
+
+def say(text, buttons=None, fmt=None):
+    """Queue a message. buttons: rows of {"text", "callback_data"}; Telegram only.
+    fmt="md": render Markdown on Telegram, falling back to plain text. fmt="note": silent italic."""
+    DB.execute("insert into outbox(body, buttons, fmt, created) values(?,?,?,?)",
+               (redact(text)[:BODY_CAP], json.dumps(buttons) if buttons else None, fmt, time.time()))
+    WAKE.set()
+
+
+def say_doc(filename, text, caption):
+    """Queue a file (Telegram). Text must already be redacted."""
+    DB.execute("insert into outbox(body, kind, filename, caption, created) values(?,?,?,?,?)",
+               (text, "doc", filename, caption, time.time()))
+    WAKE.set()
+
+
+def describe(tool, tool_input):
+    if tool == "Bash":
+        return tool_input.get("command", "")
+    return tool_input.get("file_path") or tool_input.get("notebook_path") or json.dumps(tool_input)
+
+
+# ---- outbox -----------------------------------------------------------------
+
+def whatsapp_payload(body):
+    base = {"messaging_product": "whatsapp", "to": MY_NUMBER}
+    last = float(kv_get("last_inbound", "0"))
+    if TEMPLATE and time.time() - last > WINDOW_24H:
+        param = re.sub(r"\s+", " ", body)[:900]
+        return {**base, "type": "template", "template": {
+            "name": TEMPLATE, "language": {"code": "en_US"},
+            "components": [{"type": "body", "parameters": [{"type": "text", "text": param}]}]}}
+    return {**base, "type": "text", "text": {"body": body}}
+
+
+async def send_whatsapp(client, row):
+    text = row["body"] if row["kind"] != "doc" else f"{row['caption']}: too long for WhatsApp, see the Mac."
+    r = await client.post(f"{GRAPH_BASE}/{WA_PHONE_ID}/messages", json=whatsapp_payload(text),
+                          headers={"Authorization": f"Bearer {WA_TOKEN}"})
+    return r, None
+
+
+def tg_url(method):
+    return f"{TG_BASE}/bot{TG_TOKEN}/{method}"
+
+
+def tg_chat():
+    return TG_CHAT or kv_get("tg_chat")
+
+
+async def tg_call(client, method, **body):
+    """Best-effort direct call (pairing replies, button answers). Never raises."""
+    try:
+        r = await client.post(tg_url(method), json=body)
+        return r.json() if r.status_code < 300 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+async def send_telegram(client, row):
+    if row["kind"] == "doc":
+        r = await client.post(tg_url("sendDocument"), data={"chat_id": tg_chat(), "caption": row["caption"] or ""},
+                              files={"document": (row["filename"], row["body"].encode(), "text/markdown")})
+        return r, None
+    session, rendered, plain = render(row["body"] or "(empty)", row["fmt"])
+    body = {"chat_id": tg_chat(), "text": plain, "disable_web_page_preview": True}
+    if row["fmt"] == "note":
+        body["disable_notification"] = True
+    if row["buttons"]:
+        body["reply_markup"] = {"inline_keyboard": json.loads(row["buttons"])}
+    r = None
+    if len(rendered) <= 4096:
+        r = await client.post(tg_url("sendMessage"), json={**body, "text": rendered, "parse_mode": "HTML"})
+        if r.status_code == 400:
+            log.info("outbox %s: Telegram refused the formatting, sending plain text", row["id"])
+            r = None
+    if r is None:
+        r = await client.post(tg_url("sendMessage"), json=body)
+    if session and r.status_code < 300:
+        remember_message(r, session)
+    retry_after = None
+    if r.status_code == 429:
+        try:
+            retry_after = float(r.json().get("parameters", {}).get("retry_after", 5))
+        except ValueError:
+            retry_after = 5
+    return r, retry_after
+
+
+HEADER = re.compile(r"^\[([a-z0-9][a-z0-9_-]{0,30})\] ?")
+
+
+def render(text, fmt):
+    """Internal text says "[name] ..."; Telegram shows a bold "▸ name" header (or, for a status
+    note, one italic line). Returns (session, html, plain fallback)."""
+    m = HEADER.match(text)
+    session = m[1] if m else None
+    rest = text[m.end():] if m else text
+    esc = lambda t: html.escape(t, quote=False)
+    if fmt == "note":
+        who = f"▸ {session} · " if session else ""
+        return session, f"<i>{esc(who + rest)}</i>", who + rest
+    body = md_to_html(rest) if fmt == "md" else esc(rest)
+    if session:
+        return session, f"<b>▸ {esc(session)}</b>  {body}", f"▸ {session}  {rest}"
+    return session, body, rest
+
+
+def remember_message(r, session):
+    """Which session a sent message belongs to, so a reply to it reaches that session."""
+    try:
+        message_id = r.json()["result"]["message_id"]
+    except (ValueError, KeyError, TypeError):
+        return
+    DB.execute("insert or replace into msg_sessions values(?,?,?)", (message_id, session, time.time()))
+
+
+def session_of_reply(replied):
+    if replied.get("message_id"):
+        row = DB.execute("select session from msg_sessions where message_id=?", (replied["message_id"],)).fetchone()
+        if row:
+            return row["session"]
+    m = re.match(r"(?:\[|▸ )([a-z0-9][a-z0-9_-]{0,30})", replied.get("text", ""))
+    return m[1] if m else None
+
+
+async def wait_wake(delay):
+    WAKE.clear()
+    try:
+        await asyncio.wait_for(WAKE.wait(), min(delay, 5))
+    except asyncio.TimeoutError:
+        pass
+
+
+async def outbox_loop():
+    send = send_telegram if TRANSPORT == "telegram" else send_whatsapp
+    async with httpx.AsyncClient(timeout=15) as client:
+        while True:
+            if TRANSPORT == "telegram" and not tg_chat():
+                await wait_wake(5)  # nobody paired yet: hold messages until someone is
+                continue
+            row = DB.execute("select * from outbox where status='queued' order by id limit 1").fetchone()
+            delay = row["next_try"] - time.time() if row else 5
+            if delay > 0:
+                await wait_wake(delay)
+                continue
+            retry_after, permanent = None, False
+            try:
+                r, retry_after = await send(client, row)
+                error = None if r.status_code < 300 else f"http {r.status_code}"
+                # 400 = the message itself is bad; retrying would block the queue forever.
+                # 401/403/429/5xx can recover (new token, unblocked bot), so they retry.
+                permanent = r.status_code == 400
+            except httpx.HTTPError as e:
+                error = type(e).__name__
+            if error and permanent:
+                log.warning("outbox %s rejected: %s; dropped", row["id"], error)
+                DB.execute("update outbox set status='failed', last_error=? where id=?", (error, row["id"]))
+            elif error:
+                attempts = row["attempts"] + 1
+                log.warning("outbox %s failed: %s (attempt %s)", row["id"], error, attempts)
+                wait = retry_after if retry_after else min(300, 2 ** attempts)
+                DB.execute("update outbox set attempts=?, next_try=?, last_error=? where id=?",
+                           (attempts, time.time() + wait, error, row["id"]))
+            else:
+                DB.execute("update outbox set status='sent' where id=?", (row["id"],))
+
+
+# ---- approvals --------------------------------------------------------------
+
+def close_approval(approval_id, status):
+    """Atomic, so an approval can only ever be used once."""
+    return DB.execute("update approvals set status=? where id=? and status='pending'",
+                      (status, approval_id)).rowcount == 1
+
+
+def digest_of(session, tool, tool_input):
+    if tool == "AskUserQuestion":  # PostToolUse adds "answers"; match on the questions alone
+        tool_input = {k: v for k, v in tool_input.items() if k != "answers"}
+    blob = json.dumps([session, tool, tool_input], sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def new_approval(session, tool, tool_input):
+    approval_id = secrets.token_hex(2)
+    while DB.execute("select 1 from approvals where id=?", (approval_id,)).fetchone():
+        approval_id = secrets.token_hex(2)
+    digest = digest_of(session, tool, tool_input)
+    now = time.time()
+    DB.execute("insert into approvals(id, session, tool, digest, expires, created) values(?,?,?,?,?,?)",
+               (approval_id, session, tool, digest, now + APPROVAL_TTL, now))
+    future = asyncio.get_running_loop().create_future()
+    WAITERS[approval_id] = (future, digest)
+    return approval_id, future, now
+
+
+async def await_decision(request, session, approval_id, future, started, what):
+    """Wait for the phone. Ends early, with no decision, if the Mac answers or cancels, the
+    session is made private, or it expires; no decision always means Claude asks at the Mac."""
+    try:
+        while True:
+            await asyncio.wait({future}, timeout=1)
+            if future.done():
+                return future.result()
+            if await request.is_disconnected():
+                if close_approval(approval_id, "closed"):
+                    say(f"[{session}] {what} {approval_id} closed at the Mac.")
+                return None
+            if tmuxctl.is_private(session):
+                if close_approval(approval_id, "closed"):
+                    say(f"{what} {approval_id} closed: that session was made private.")
+                return None
+            if time.time() >= started + APPROVAL_TTL:
+                if close_approval(approval_id, "expired"):
+                    say(f"[{session}] {what} {approval_id} expired. Nothing was decided; "
+                        "it is still waiting at the Mac.")
+                return None
+    finally:
+        WAITERS.pop(approval_id, None)
+        QUIZZES.pop(approval_id, None)
+        if TEXT_WAIT.get("quiz") == approval_id:
+            TEXT_WAIT.clear()
+
+
+# ---- Claude's questions (AskUserQuestion) -------------------------------------
+# Verified on 2.1.332: answering PermissionRequest with allow + updatedInput.answers
+# ({question text: label, or "A, B" for multi-select, or any typed text}) answers the
+# question; the same question shows at the Mac meanwhile, and whichever answers first wins.
+
+QUIZZES = {}     # approval id -> {"session", "questions", "answers", "current", "picked"}
+TEXT_WAIT = {}   # {"quiz": id, "qi": n} while the phone is typing its own answer
+
+
+def quiz_keyboard(quiz_id, qi):
+    quiz = QUIZZES[quiz_id]
+    q = quiz["questions"][qi]
+    multi = q.get("multiSelect")
+    rows = []
+    for oi, option in enumerate(q.get("options", [])):
+        mark = ("☑ " if oi in quiz["picked"] else "☐ ") if multi else ""
+        rows.append([{"text": (mark + option.get("label", "?"))[:60], "callback_data": f"q:{quiz_id}:{qi}:{oi}"}])
+    last = [{"text": "✏️ Type my own", "callback_data": f"q:{quiz_id}:{qi}:t"}]
+    if multi:
+        last.append({"text": "✅ Submit", "callback_data": f"q:{quiz_id}:{qi}:s"})
+    rows.append(last)
+    return rows
+
+
+def send_question(quiz_id):
+    quiz = QUIZZES[quiz_id]
+    qi, questions = quiz["current"], quiz["questions"]
+    q = questions[qi]
+    count = f" {qi + 1}/{len(questions)}" if len(questions) > 1 else ""
+    header = f" · {q['header']}" if q.get("header") else ""
+    lines = [f"[{quiz['session']}] ❓ Question{count}{header}", q.get("question", "")]
+    if q.get("multiSelect"):
+        lines.append("(pick one or more, then Submit)")
+    described = [f"• {o.get('label')}: {o.get('description')}" for o in q.get("options", []) if o.get("description")]
+    if described:
+        lines += [""] + described
+    quiz["picked"] = set()
+    say("\n".join(lines), buttons=quiz_keyboard(quiz_id, qi))
+
+
+def record_answer(quiz_id, answer):
+    """Store the answer to the current question; ask the next one or hand all answers to Claude."""
+    quiz = QUIZZES[quiz_id]
+    q = quiz["questions"][quiz["current"]]
+    quiz["answers"][q.get("question", "")] = answer
+    quiz["current"] += 1
+    if quiz["current"] < len(quiz["questions"]):
+        send_question(quiz_id)
+        return "Recorded."
+    if not close_approval(quiz_id, "answered"):
+        return "This question is no longer waiting."
+    waiter = WAITERS.get(quiz_id)
+    if waiter and not waiter[0].done():
+        waiter[0].set_result({"answers": dict(quiz["answers"])})
+    return "Sent to Claude."
+
+
+async def wait_for_answers(request, session, tool_input):
+    questions = tool_input.get("questions") or []
+    if not questions or TRANSPORT != "telegram":
+        say(f"[{session}] Claude has a question. Answer it at the Mac.")
+        return None
+    quiz_id, future, started = new_approval(session, "AskUserQuestion", tool_input)
+    QUIZZES[quiz_id] = {"session": session, "questions": questions, "answers": {}, "current": 0, "picked": set()}
+    send_question(quiz_id)
+    result = await await_decision(request, session, quiz_id, future, started, "Question")
+    if isinstance(result, dict):
+        return {"decision": "allow", "updated_input": {**tool_input, "answers": result["answers"]}}
+    return {"decision": None}
+
+
+async def wait_for_approval(request, session, payload):
+    tool = payload.get("tool_name", "")
+    tool_input = payload.get("tool_input") or {}
+    if tool == "AskUserQuestion":
+        return await wait_for_answers(request, session, tool_input)
+    approval_id, future, started = new_approval(session, tool, tool_input)
+    say(f"[{session}] Allow {tool}?\n{tail(describe(tool, tool_input), 1200)}\n\n"
+        f"Reply: y {approval_id}  or  n {approval_id}  ({APPROVAL_TTL // 60} min)",
+        buttons=[[{"text": "✅ Allow", "callback_data": f"y:{approval_id}"},
+                  {"text": "❌ Deny", "callback_data": f"n:{approval_id}"}]])
+    return {"decision": await await_decision(request, session, approval_id, future, started, "Approval")}
+
+
+# ---- agy permission prompts (screen based) -------------------------------------
+# agy has no PermissionRequest hook, so its prompts are read off the screen. A key is only
+# sent after re-checking that the very same prompt is still showing.
+
+AGY_OPEN = {}      # session -> (approval id, command shown in the prompt)
+AGY_ANSWERED = {}  # session -> (command, time): agy takes a moment to redraw after our key
+
+
+async def agy_watch_loop():
+    while True:
+        await asyncio.sleep(2)
+        try:
+            check_unlocks()
+        except Exception:
+            log.exception("unlock check failed")
+        try:
+            for name in tmuxctl.shared_names():
+                if tmuxctl.agent(name) == "agy":
+                    await agy_check(name)
+        except Exception:
+            log.exception("agy watch failed")
+
+
+async def agy_check(name):
+    command = await asyncio.to_thread(tmuxctl.agy_prompt, name)
+    current = AGY_OPEN.get(name)
+    if current and current[1] == command:
+        return
+    if current:  # prompt gone (answered at the Mac) or replaced by another one
+        AGY_OPEN.pop(name, None)
+        if close_approval(current[0], "terminal"):
+            note(f"[{name}] Approval {current[0]} was answered at the Mac.")
+        waiter = WAITERS.get(current[0])
+        if waiter and not waiter[0].done():
+            waiter[0].set_result(None)
+    if command is None:
+        return
+    done = AGY_ANSWERED.get(name)
+    if done and done[0] == command and time.time() - done[1] < 6:
+        return
+    approval_id, future, started = new_approval(name, "AgyPrompt", {"command": command})
+    AGY_OPEN[name] = (approval_id, command)
+    say(f"[{name}] Allow command?\n{tail(command, 1200)}\n\n"
+        f"Reply: y {approval_id}  or  n {approval_id}  ({APPROVAL_TTL // 60} min)",
+        buttons=[[{"text": "✅ Allow", "callback_data": f"y:{approval_id}"},
+                  {"text": "❌ Deny", "callback_data": f"n:{approval_id}"}]])
+    asyncio.create_task(agy_act(name, approval_id, future, started, command))
+
+
+async def agy_act(name, approval_id, future, started, command):
+    try:
+        while not future.done():
+            await asyncio.wait({future}, timeout=1)
+            if future.done():
+                break
+            if tmuxctl.is_private(name):
+                if close_approval(approval_id, "closed"):
+                    say(f"Approval {approval_id} closed: that session was made private.")
+                return
+            if time.time() >= started + APPROVAL_TTL:
+                if close_approval(approval_id, "expired"):
+                    say(f"[{name}] Approval {approval_id} expired. Nothing was decided; "
+                        "it is still waiting at the Mac.")
+                return
+        decision = future.result()
+        if decision not in ("allow", "deny"):
+            return
+        if await asyncio.to_thread(tmuxctl.agy_prompt, name) != command:
+            say(f"[{name}] That prompt is no longer on screen, so no key was pressed.")
+            return
+        AGY_OPEN.pop(name, None)  # our own key closes the prompt: not "answered at the Mac"
+        AGY_ANSWERED[name] = (command, time.time())
+        if not await asyncio.to_thread(tmuxctl.agy_answer, name, decision == "allow"):
+            say(f"[{name}] Could not confirm the Allow option was selected, so nothing was pressed.")
+    finally:
+        WAITERS.pop(approval_id, None)
+
+
+def answer_approval(approval_id, allow):
+    row = DB.execute("select * from approvals where id=?", (approval_id,)).fetchone()
+    if not row:
+        return f"No approval {approval_id}."
+    if row["tool"] == "AskUserQuestion":
+        return f"{approval_id} is one of Claude's questions: answer it with its buttons."
+    if row["status"] != "pending":
+        return f"Approval {approval_id} is already {row['status']}."
+    if time.time() >= row["expires"]:
+        close_approval(approval_id, "expired")
+        return f"Approval {approval_id} has expired."
+    waiter = WAITERS.get(approval_id)
+    if not waiter or waiter[1] != row["digest"]:
+        close_approval(approval_id, "closed")
+        return f"Approval {approval_id} is no longer waiting."
+    if not close_approval(approval_id, "allowed" if allow else "denied"):
+        return f"Approval {approval_id} is already closed."
+    waiter[0].set_result("allow" if allow else "deny")
+    return f"{'Allowed' if allow else 'Denied'} {approval_id}."
+
+
+def settle_at_terminal(session, payload):
+    digest = digest_of(session, payload.get("tool_name", ""), payload.get("tool_input") or {})
+    rows = DB.execute("select id, tool from approvals where session=? and digest=? and status='pending'",
+                      (session, digest)).fetchall()
+    for row in rows:
+        if close_approval(row["id"], "terminal"):
+            waiter = WAITERS.get(row["id"])
+            if waiter and not waiter[0].done():
+                waiter[0].set_result(None)
+            what = "Question" if row["tool"] == "AskUserQuestion" else "Approval"
+            note(f"[{session}] {what} {row['id']} was answered at the Mac.")
+
+
+# ---- hook port --------------------------------------------------------------
+
+hook_app = App()
+
+
+async def deliver_queued(session):
+    await asyncio.sleep(2.5)
+    if tmuxctl.state(session) != "idle" or tmuxctl.is_private(session):
+        return
+    row = DB.execute("select * from queued where session=? order by id limit 1", (session,)).fetchone()
+    if row:
+        DB.execute("delete from queued where id=?", (row["id"],))
+        policy.mark_remote(RUN_DIR, session, row["body"])
+        await asyncio.to_thread(tmuxctl.send_text, session, row["body"])
+        note(f"[{session}] Delivered queued message.")
+
+
+@hook_app.post("/hook")
+async def hook(request: Request):
+    if not hmac.compare_digest(request.headers.get("x-ab-hook", ""), HOOK_TOKEN):
+        raise HTTPException(403)
+    data = await request.json()
+    session, event, payload = data["session"], data["event"], data.get("payload") or {}
+    now = time.time()
+    DB.execute("insert into sessions values(?,?,?,?) on conflict(name) do update set "
+               "cwd=coalesce(excluded.cwd, cwd), last_event=excluded.last_event, last_t=excluded.last_t",
+               (session, payload.get("cwd"), event, now))
+    DB.execute("insert into events(t, session, event, detail) values(?,?,?,?)",
+               (now, session, event, payload.get("tool_name")))
+
+    if tmuxctl.is_private(session):
+        # Private: the phone hears nothing and decides nothing. A permission prompt simply
+        # stays at the terminal (no decision = Claude asks there, as if the bridge were off).
+        return {}
+    if event == "PermissionRequest":
+        return await wait_for_approval(request, session, payload)
+    if event == "PostToolUse":
+        settle_at_terminal(session, payload)
+    elif event == "Stop":
+        if hears(session, payload):
+            say_reply(session, "Done", payload.get("last_assistant_message"))
+        asyncio.create_task(deliver_queued(session))
+    elif event == "StopFailure":
+        if hears(session, payload):
+            say(f"[{session}] Error: {payload.get('error', 'unknown')}\n"
+                f"{tail(payload.get('last_assistant_message') or '', 300)}")
+    elif event == "Unlocked":
+        what = describe(payload.get("tool_name", ""), payload.get("tool_input") or {})
+        say(f"[{session}] ⚠ Ran under unlock ({payload.get('reason')}):\n{tail(what, 400)}")
+    elif event == "Blocked":
+        what = describe(payload.get("tool_name", ""), payload.get("tool_input") or {})
+        say(f"[{session}] Blocked ({payload.get('reason')}):\n{tail(what, 400)}\n"
+            "This can only be done at the Mac.")
+    elif event == "Notification":
+        if payload.get("notification_type") not in ("permission_prompt", "idle_prompt") and watching(session):
+            say(f"[{session}] {payload.get('message', 'Waiting for you.')}")
+    elif event == "SessionEnd":
+        if watching(session):
+            note(f"[{session}] Session ended ({payload.get('reason', 'unknown')}).")
+    return {}
+
+
+# ---- watch mode ---------------------------------------------------------------
+# The phone is quiet by default: a session's replies and notices arrive only while it is
+# watched (/watch <name>, or /watch all for everything). Always delivered regardless: the
+# reply to anything sent from the phone, approvals, Claude's questions, command answers.
+
+def watched_set():
+    try:
+        return set(json.loads(kv_get("watched", "[]")))
+    except ValueError:
+        return set()
+
+
+def watching(session):
+    return kv_get("watch_all") == "1" or session in watched_set()
+
+
+def hears(session, payload):
+    """Send this session's reply? Watched, or this turn was started from the phone."""
+    if watching(session):
+        return True
+    try:
+        last = payload.get("last_user_input") if tmuxctl.agent(session) == "agy" else None
+        return policy.turn_is_remote(RUN_DIR, session, last)
+    except Exception:
+        return True
+
+
+def watch_command(command, rest):
+    names = tmuxctl.shared_names()
+    if command == "/watching":
+        if kv_get("watch_all") == "1":
+            return "Watching all sessions (every reply comes here). /unwatch all to go quiet."
+        live = sorted(watched_set() & set(names))
+        return ("Watching: " + ", ".join(live) if live else "Watching nothing: the phone is quiet.") + \
+            "\nYou still always get replies to what you send, approvals and questions."
+    target = rest or active_session()
+    on = command == "/watch"
+    if target == "all":
+        kv_set("watch_all", "1" if on else "0")
+        if not on:
+            kv_set("watched", "[]")
+        return ("👁 Watching all sessions: every reply comes here." if on else
+                "🔕 Quiet: replies only for what you send from here, plus approvals and questions.")
+    if not target or target not in names:
+        return f"No session {target or '(none given)'}. /list shows them."
+    current = watched_set()
+    current = current | {target} if on else current - {target}
+    kv_set("watched", json.dumps(sorted(current)))
+    if not on and kv_get("watch_all") == "1":
+        kv_set("watch_all", "0")
+        kv_set("watched", json.dumps(sorted(set(names) - {target})))
+    return (f"👁 Watching {target}: its replies come here until /unwatch {target}." if on else
+            f"🔕 Stopped watching {target}.")
+
+
+# ---- emergency unlock -------------------------------------------------------------
+# PIN set only at the Mac (agb pin). /unlock <name> [minutes] -> the bot asks for the PIN, the
+# PIN message is deleted from the chat, and phone turns in that session skip the block list
+# (except policy.NEVER_UNLOCKED) until /lock or the time runs out.
+
+PIN_WAIT = {}           # {"session", "minutes", "t"} while the bot waits for the PIN
+PIN_TRIES, PIN_PAUSE = 3, 15 * 60
+LOCK_NOTICE = set()     # sessions whose unlock we already announced as active
+
+
+def unlock_command(command, rest):
+    words = rest.split()
+    if command == "/lock":
+        target = words[0] if words else active_session()
+        targets = tmuxctl.names() if target == "all" else [target] if target else []
+        closed = [t for t in targets if relock(t)]
+        return "🔒 Locked " + ", ".join(closed) + "." if closed else "Nothing was unlocked."
+    if not os.path.exists(policy.pin_path(RUN_DIR)):
+        return "No PIN is set. Set one at the Mac first: agb pin"
+    if kv_get("pin_disabled") == "1":
+        return "Unlock is switched off after too many wrong PINs. Run  agb pin  at the Mac to turn it back on."
+    if time.time() < float(kv_get("pin_paused_until", "0") or 0):
+        return "Too many wrong PINs: unlock is paused for a while. Try again later."
+    target = words[0] if words and not words[0].isdigit() else active_session()
+    minutes = next((int(w) for w in words if w.isdigit()), 15)
+    if not target or target not in tmuxctl.shared_names():
+        return f"No session {target or '(none given)'}. /list shows them."
+    minutes = max(1, min(minutes, policy.UNLOCK_MAX_MIN))
+    PIN_WAIT.update(session=target, minutes=minutes, t=time.time())
+    return (f"🔑 Send your PIN to unlock {target} for {minutes} min. "
+            "The message is deleted right away. (Waiting 2 min.)")
+
+
+def relock(session):
+    path = policy.unlock_path(RUN_DIR, session)
+    LOCK_NOTICE.discard(session)
+    if os.path.exists(path):
+        os.remove(path)
+        return True
+    return False
+
+
+def looks_like_pin(text):
+    return 4 <= len(text) <= 32 and " " not in text and not text.startswith("/") \
+        and os.path.exists(policy.pin_path(RUN_DIR)) \
+        and policy.pin_ok(RUN_DIR, text)
+
+
+async def take_pin(client, message, text):
+    """Handle a message while waiting for the PIN, or a PIN sent by mistake. True = consumed."""
+    waiting = PIN_WAIT and time.time() - PIN_WAIT.get("t", 0) < 120
+    if not waiting:
+        PIN_WAIT.clear()
+        if looks_like_pin(text):
+            await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=message.get("message_id"))
+            say("That message was your PIN, so it was deleted and NOT sent to any session.")
+            return True
+        return False
+    await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=message.get("message_id"))
+    session, minutes = PIN_WAIT["session"], PIN_WAIT["minutes"]
+    PIN_WAIT.clear()
+    if not policy.pin_ok(RUN_DIR, text.strip()):
+        fails = int(kv_get("pin_fails", "0") or 0) + 1
+        kv_set("pin_fails", fails)
+        if fails >= 2 * PIN_TRIES:
+            kv_set("pin_disabled", "1")
+            say("Wrong PIN. Unlock is now switched off. Run  agb pin  at the Mac to turn it back on.")
+        elif fails % PIN_TRIES == 0:
+            kv_set("pin_paused_until", time.time() + PIN_PAUSE)
+            say(f"Wrong PIN ({fails}). Unlock is paused for {PIN_PAUSE // 60} min.")
+        else:
+            say(f"Wrong PIN ({fails}). Nothing was unlocked.")
+        log.warning("wrong unlock PIN (%s)", fails)
+        return True
+    kv_set("pin_fails", "0")
+    path = policy.unlock_path(RUN_DIR, session)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"until": time.time() + minutes * 60}, f)
+    LOCK_NOTICE.add(session)
+    log.warning("session %s unlocked from the phone for %s min", session, minutes)
+    say(f"🔓 {session} unlocked for {minutes} min. What you send from here can now do the things the "
+        f"block list normally stops (each one is reported). Settings and the bridge itself stay "
+        f"protected. /lock {session} ends it now.")
+    return True
+
+
+def check_unlocks():
+    """Announce unlocks that ran out (the hook already ignores expired ones)."""
+    for session in list(LOCK_NOTICE):
+        if not policy.unlocked_until(RUN_DIR, session):
+            relock(session)
+            note(f"[{session}] 🔒 Locked again (unlock time is up).")
+
+
+# ---- pinned board ----------------------------------------------------------------
+# One pinned message lists the shared sessions and is edited in place when anything changes,
+# instead of new messages piling up. Edits do not notify; the pin shows once.
+
+async def fresh_board():
+    async with httpx.AsyncClient(timeout=15) as client:
+        await update_board(client, force_new=True)
+
+
+def board_sessions():
+    """tmux part of the board (runs in a thread: no database here)."""
+    return [(n, tmuxctl.state(n), tmuxctl.agent(n)) for n in tmuxctl.shared_names()]
+
+
+def board_text(sessions):
+    rows = []
+    for n, state, agent_name in sessions:
+        bits = [state]
+        if agent_name != "claude":
+            bits.append(agent_name)
+        if watching(n):
+            bits.append("👁")
+        if policy.unlocked_until(RUN_DIR, n):
+            bits.append("🔓 unlocked")
+        rows.append(f"▸ <b>{html.escape(n)}</b> · " + " · ".join(bits))
+    return "📋 <b>Sessions</b>\n" + ("\n".join(rows) if rows else "<i>none running</i>")
+
+
+async def board_loop():
+    async with httpx.AsyncClient(timeout=15) as client:
+        while True:
+            try:
+                await update_board(client)
+            except Exception:
+                log.exception("board update failed")
+            await asyncio.sleep(10)
+
+
+async def update_board(client, force_new=False):
+    chat = tg_chat()
+    if not chat:
+        return
+    text = board_text(await asyncio.to_thread(board_sessions))
+    board_id = kv_get("board_msg_id")
+    if board_id and not force_new:
+        if text == kv_get("board_text"):
+            return
+        try:
+            r = await client.post(tg_url("editMessageText"), json={
+                "chat_id": chat, "message_id": int(board_id), "text": text, "parse_mode": "HTML"})
+            ok = r.status_code < 300 or "not modified" in r.text
+        except httpx.HTTPError:
+            return  # network trouble: try again next round, do not pin a duplicate
+        if ok:
+            kv_set("board_text", text)
+            return
+    if board_id:  # gone or replaced: unpin the old one before pinning a new board
+        await tg_call(client, "unpinChatMessage", chat_id=chat, message_id=int(board_id))
+    r = await tg_call(client, "sendMessage", chat_id=chat, text=text, parse_mode="HTML", disable_notification=True)
+    if r and r.get("result"):
+        kv_set("board_msg_id", r["result"]["message_id"])
+        kv_set("board_text", text)
+        await tg_call(client, "pinChatMessage", chat_id=chat, message_id=r["result"]["message_id"],
+                      disable_notification=True)
+
+
+# ---- WhatsApp commands ------------------------------------------------------
+
+HELP = """/list  sessions
+/use <name>  pick the active session
+/watch <name>|all  get that session's replies here
+/unwatch <name>|all  stop them; /watching  shows what is watched
+/unlock <name> [min]  with your PIN: allow blocked actions (max 60 min)
+/lock <name>|all  end an unlock
+/board  re-pin the live sessions board
+Photos and files go to the session too: with a caption they are sent at once, without one
+they go with your next message (/send sends them alone).
+Voice notes (if turned on with agb voice-setup): you see what was heard, then tap Send.
+/status  active session state
+/log [n]  last n terminal lines
+/stop  press Esc
+/mode auto|manual  change mode
+/queue <text>  deliver when idle
+y <id> / n <id>  answer an approval
+Claude's questions arrive with a button per option, plus "Type my own".
+Any other text goes to the active session when idle.
+Reply to a [name] message to talk to that session."""
+
+
+def active_session():
+    live = tmuxctl.shared_names()
+    active = kv_get("active")
+    if active in live:
+        return active
+    return live[0] if len(live) == 1 else None
+
+
+NO_SESSION = "No active session. /list then /use <name>, or reply to a [name] message."
+REFUSE = {"busy": "Session busy. Use /queue <text> or /stop first.",
+          "prompt": "Session is waiting on a prompt. Answer it or /stop first.",
+          "gone": "Session is gone: Claude exited.",
+          "shell": "Claude is not running in that pane, so nothing was sent.",
+          "unknown": "Could not confirm Claude's input box is ready, so nothing was sent."}
+
+
+def clean_text(text):
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+
+
+async def deliver(session, text):
+    state = tmuxctl.state(session)
+    if state != "idle":
+        return say(f"[{session}] {REFUSE[state]}")
+    policy.mark_remote(RUN_DIR, session, text)  # this turn comes from the phone: block list on
+    await asyncio.to_thread(tmuxctl.send_text, session, text)
+    note(f"[{session}] Sent.")
+
+
+async def handle_text(text, target=None):
+    """target: session named by the message being replied to; it wins over the active one."""
+    text = text.strip()
+    m = re.fullmatch(r"([yn])\s+([0-9a-f]{4})", text, re.I)
+    if m:
+        return say(answer_approval(m[2].lower(), m[1].lower() == "y"))
+
+    command, _, rest = text.partition(" ")
+    rest = rest.strip()
+    command = command.lower()
+    if command == "/help":
+        return say(HELP)
+    if command == "/list":
+        live = tmuxctl.shared_names()
+        active = kv_get("active")
+        def tag(n):
+            a = tmuxctl.agent(n)
+            return "" if a == "claude" else f" [{a}]"
+        lines = [f"{'*' if n == active else '-'} {n}{tag(n)}: {tmuxctl.state(n)}, {tmuxctl.mode(n)}"
+                 + (" 👁" if watching(n) else "") for n in live]
+        buttons = [([{"text": f"Use {n}", "callback_data": f"u:{n}"}] if n != active else []) +
+                   [{"text": ("🔕 Unwatch " if watching(n) else "👁 Watch ") + n,
+                     "callback_data": ("x:" if watching(n) else "w:") + n}] for n in live]
+        return say("\n".join(lines) or "No sessions. Start one at the Mac with: agb new <name> <dir>",
+                   buttons=buttons or None)
+    if command == "/board":
+        kv_set("board_text", "")
+        asyncio.create_task(fresh_board())
+        return note("Board refreshed and pinned.")
+    if command in ("/unlock", "/lock"):
+        return say(unlock_command(command, rest.lower()))
+    if command in ("/watch", "/unwatch", "/watching"):
+        return say(watch_command(command, rest.lower()))
+    if command == "/use":
+        if rest not in tmuxctl.shared_names():
+            return say(f"No session {rest or '(none given)'}.")
+        kv_set("active", rest)
+        return note(f"Active session: {rest}.")
+
+    if text.startswith("/") and command not in ("/status", "/log", "/stop", "/mode", "/queue"):
+        return say(f"Unknown command {command}. /help lists them.")
+
+    if target:
+        if target not in tmuxctl.shared_names():
+            return say(f"[{target}] Session is gone, nothing was sent.")
+        kv_set("active", target)  # follow-ups without a reply go to the same session
+    session = target or active_session()
+    if not session:
+        return say(NO_SESSION)
+    if command == "/status":
+        row = DB.execute("select * from sessions where name=?", (session,)).fetchone()
+        last = f", last event {row['last_event']}" if row else ""
+        return say(f"[{session}] {tmuxctl.state(session)}, {tmuxctl.mode(session)}{last}")
+    if command == "/log":
+        lines = min(int(rest), 200) if rest.isdigit() else 30
+        return say(f"[{session}]\n{tail(tmuxctl.capture(session, lines).strip(), LOG_CAP)}")
+    if command == "/stop":
+        tmuxctl.escape(session)
+        await asyncio.sleep(1.5)
+        asyncio.create_task(deliver_queued(session))
+        return say(f"[{session}] Esc sent. Now {tmuxctl.state(session)}.")
+    if command == "/mode":
+        if tmuxctl.agent(session) != "claude":
+            return say(f"[{session}] /mode only works for Claude sessions; this one runs {tmuxctl.agent(session)}.")
+        if rest not in ("auto", "manual"):
+            return say(f"[{session}] Mode is {tmuxctl.mode(session)}. Use /mode auto or /mode manual.")
+        state = tmuxctl.state(session)
+        if state != "idle":
+            return say(f"[{session}] {REFUSE[state]}")
+        changed = await asyncio.to_thread(tmuxctl.set_mode, session, rest)
+        return say(f"[{session}] Mode is now {tmuxctl.mode(session)}."
+                   + ("" if changed else f" Could not switch to {rest}."))
+
+    body = clean_text(rest if command == "/queue" else text)
+    if not body:
+        return say("Nothing to send.")
+    # In Claude's input box these prefixes change what the line means: "!" runs a shell command.
+    if body[0] in "!&#":
+        return say(f"Refused: a message starting with {body[0]} could run outside Claude's prompt.")
+    if command == "/queue" and tmuxctl.state(session) != "idle":
+        DB.execute("insert into queued(session, body) values(?,?)", (session, body))
+        return say(f"[{session}] Queued.")
+    await deliver(session, body)
+
+
+async def handle_message(message):
+    if re.sub(r"\D", "", message.get("from", "")) != MY_NUMBER or not MY_NUMBER:
+        log.warning("ignored message from a sender not on the allowlist")
+        return
+    message_id = message.get("id", "")
+    inserted = DB.execute("insert or ignore into seen_msg_ids values(?,?)", (message_id, time.time()))
+    if not message_id or inserted.rowcount == 0:
+        return
+    kv_set("last_inbound", time.time())
+    if time.time() - int(message.get("timestamp", 0)) > MAX_MESSAGE_AGE:
+        return say("Ignored a message older than 5 minutes. Send it again if you still want it.")
+    if message.get("type") != "text":
+        return say("Only text messages are supported.")
+    await handle_text(message.get("text", {}).get("body", ""))
+
+
+def note_status(status):
+    """Meta accepts a send first and reports delivery failure later, only by webhook."""
+    if status.get("status") != "failed":
+        return
+    for error in status.get("errors", []) or [{}]:
+        log.warning("delivery failed: code %s, %s", error.get("code"), error.get("title"))
+
+
+# ---- Telegram -----------------------------------------------------------------
+
+PAIR = {"code": None, "fails": 0}
+STALE = {"count": 0}
+TG_COMMANDS = [("help", "commands"), ("list", "sessions"), ("use", "pick the active session"),
+               ("status", "active session state"), ("log", "last terminal lines"),
+               ("stop", "press Esc"), ("mode", "auto or manual"), ("queue", "deliver when idle"),
+               ("watch", "get a session's replies (or: all)"), ("unwatch", "stop them (or: all)"),
+               ("watching", "what is being watched"), ("unlock", "PIN: allow blocked actions for a while"),
+               ("lock", "end an unlock"), ("board", "re-pin the sessions board")]
+
+
+def pair_code_path():
+    return os.path.join(RUN_DIR, "pair_code")
+
+
+def new_pair_code():
+    """Shown only on the Mac (log + run/pair_code), so only someone at the Mac can pair."""
+    PAIR["code"] = f"{secrets.randbelow(10 ** 6):06d}"
+    fd = os.open(pair_code_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(PAIR["code"])
+    log.warning("Telegram is not paired. Send this to your bot:  /pair %s   (or run: agb pair)", PAIR["code"])
+
+
+async def try_pair(client, chat, text):
+    chat_id = chat.get("id")
+    if chat.get("type") != "private":
+        return
+    m = re.fullmatch(r"/pair(?:@\w+)?\s+(\d{6})", text.strip())
+    if not m:
+        await tg_call(client, "sendMessage", chat_id=chat_id,
+                      text="This bot is not paired. Send /pair <code>. The code is on the Mac: run  agb pair")
+        return
+    if not PAIR["code"] and PAIR["fails"] < PAIR_TRIES:
+        new_pair_code()  # unpaired while running (agb unpair): the code is now in the Mac's log
+        await tg_call(client, "sendMessage", chat_id=chat_id,
+                      text="A new code was made. On the Mac run  agb pair  and send /pair <code>.")
+        return
+    if PAIR["fails"] >= PAIR_TRIES or not PAIR["code"]:
+        await tg_call(client, "sendMessage", chat_id=chat_id,
+                      text="Pairing is locked after too many wrong codes. Restart the bridge at the Mac.")
+        return
+    if not hmac.compare_digest(m[1], PAIR["code"]):
+        PAIR["fails"] += 1
+        log.warning("wrong pairing code (%s/%s)", PAIR["fails"], PAIR_TRIES)
+        if PAIR["fails"] >= PAIR_TRIES:
+            PAIR["code"] = None
+            if os.path.exists(pair_code_path()):
+                os.remove(pair_code_path())
+        await tg_call(client, "sendMessage", chat_id=chat_id, text="Wrong code.")
+        return
+    kv_set("tg_chat", chat_id)
+    PAIR["code"] = None
+    if os.path.exists(pair_code_path()):
+        os.remove(pair_code_path())
+    log.warning("Telegram paired with a chat. Only that chat is obeyed from now on.")
+    say("Paired. This chat now controls AgentBridge.\n\n" + HELP)
+
+
+async def handle_tg_callback(client, q):
+    paired = tg_chat()
+    if not paired or str(q.get("from", {}).get("id")) != paired:
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q.get("id"), text="Not allowed.")
+        return
+    action, _, arg = (q.get("data") or "").partition(":")
+    message = q.get("message") or {}
+    if action in ("y", "n") and re.fullmatch(r"[0-9a-f]{4}", arg):
+        result = answer_approval(arg, action == "y")
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=result)
+        if message.get("message_id"):
+            # Editing without reply_markup also removes the buttons, so they cannot be pressed twice.
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=(message.get("text", "") + f"\n\n→ {result}")[:4096])
+        return
+    m = re.fullmatch(r"([0-9a-f]{4}):(\d):(\d+|t|s)", arg) if action == "q" else None
+    if m:
+        toast = quiz_tap(m[1], int(m[2]), m[3])
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast["toast"])
+        if message.get("message_id") and toast.get("keyboard"):
+            await tg_call(client, "editMessageReplyMarkup", chat_id=paired, message_id=message["message_id"],
+                          reply_markup={"inline_keyboard": toast["keyboard"]})
+        elif message.get("message_id") and toast.get("done"):
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=(message.get("text", "") + f"\n\n→ {toast['done']}")[:4096])
+        return
+    vm = re.fullmatch(r"([0-9a-f]{4}):([sc])", arg) if action == "v" else None
+    if vm:
+        toast, done = await voice_tap(vm[1], vm[2])
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast)
+        if done and message.get("message_id"):
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
+        return
+    await tg_call(client, "answerCallbackQuery", callback_query_id=q.get("id"))
+    if action == "u" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", arg):
+        await handle_text(f"/use {arg}")
+    elif action in ("w", "x") and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", arg):
+        await handle_text(f"/{'watch' if action == 'w' else 'unwatch'} {arg}")
+
+
+def quiz_tap(quiz_id, qi, choice):
+    """A button on one of Claude's questions. Returns the toast to show, plus either a new
+    keyboard (multi-select toggled) or the answer text (question settled, buttons removed)."""
+    quiz = QUIZZES.get(quiz_id)
+    if not quiz:
+        return {"toast": "This question is no longer waiting.", "done": "no longer waiting"}
+    if qi != quiz["current"]:
+        return {"toast": "Already answered.", "done": "answered"}
+    q = quiz["questions"][qi]
+    options = q.get("options", [])
+    if choice == "t":
+        TEXT_WAIT.update(quiz=quiz_id, qi=qi)
+        say(f"[{quiz['session']}] ✏️ Type your answer to: {q.get('question', '')}")
+        return {"toast": "Type your answer as the next message."}
+    if choice == "s":
+        if not quiz["picked"]:
+            return {"toast": "Pick at least one option first."}
+        answer = ", ".join(options[i].get("label", "") for i in sorted(quiz["picked"]))
+        return {"toast": record_answer(quiz_id, answer), "done": answer}
+    oi = int(choice)
+    if oi >= len(options):
+        return {"toast": "Unknown option."}
+    if q.get("multiSelect"):
+        quiz["picked"] ^= {oi}
+        return {"toast": "", "keyboard": quiz_keyboard(quiz_id, qi)}
+    answer = options[oi].get("label", "")
+    return {"toast": record_answer(quiz_id, answer), "done": answer}
+
+
+def take_typed_answer(text):
+    """If the phone pressed "Type my own", the next plain message is that answer."""
+    quiz_id, qi = TEXT_WAIT.get("quiz"), TEXT_WAIT.get("qi")
+    quiz = QUIZZES.get(quiz_id)
+    if not quiz or text.startswith("/") or re.fullmatch(r"[yn]\s+[0-9a-f]{4}", text, re.I):
+        return False
+    TEXT_WAIT.clear()
+    if qi != quiz["current"]:
+        return False
+    result = record_answer(quiz_id, text)
+    say(f"[{quiz['session']}] ✅ \"{tail(text, 200)}\". {result}")
+    return True
+
+
+# ---- photos and files from the phone ---------------------------------------------
+# Saved in the bridge's own run/inbox/<session>/ (never inside a project), then handed to the
+# session as a file path in the prompt. A caption sends at once; without one the file waits
+# for the next message (or /send). An album arrives as several messages: gather them briefly.
+
+TG_FILE_LIMIT = 20 * 1024 * 1024  # Bot API download limit
+ATTACH = {}                       # {"session", "paths": [...], "t"}
+ATTACH_TTL = 600
+
+
+def attachment_of(message):
+    if message.get("photo"):
+        return message["photo"][-1], "photo.jpg"  # sizes come smallest first
+    doc = message.get("document")
+    if doc:
+        return doc, doc.get("file_name") or "file"
+    return None
+
+
+def inbox_dir(session):
+    path = os.path.join(RUN_DIR, "inbox", re.sub(r"[^a-z0-9_-]", "_", session))
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+async def download(client, file_id, session, name):
+    meta = await tg_call(client, "getFile", file_id=file_id)
+    file_path = ((meta or {}).get("result") or {}).get("file_path")
+    if not file_path:
+        return None
+    r = await client.get(f"{TG_BASE}/file/bot{TG_TOKEN}/{file_path}")
+    if r.status_code >= 300:
+        return None
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[-80:] or "file"
+    path = os.path.join(inbox_dir(session), f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}-{safe}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(r.content)
+    return path
+
+
+async def take_attachment(client, message, target):
+    info, name = attachment_of(message)
+    session = target or active_session()
+    if not session or session not in tmuxctl.shared_names():
+        return say(NO_SESSION)
+    if (info.get("file_size") or 0) > TG_FILE_LIMIT:
+        return say("That file is over 20 MB, the most a Telegram bot can download.")
+    if ATTACH.get("session") not in (None, session) or time.time() - ATTACH.get("t", 0) > ATTACH_TTL:
+        ATTACH.clear()
+    path = await download(client, info["file_id"], session, name)
+    if not path:
+        return say("Could not download that file from Telegram. Try again.")
+    ATTACH.setdefault("paths", []).append(path)
+    ATTACH.update(session=session, t=time.time())
+    caption = (message.get("caption") or "").strip()
+    if caption:
+        ATTACH["caption"] = caption
+    if caption or message.get("media_group_id"):
+        if not ATTACH.get("flush"):  # an album: let the rest of it arrive, then send once
+            ATTACH["flush"] = asyncio.create_task(flush_album(session))
+        return
+    count = len(ATTACH["paths"])
+    note(f"[{session}] 📎 {count} file{'s' if count > 1 else ''} attached. Your next message goes with "
+         f"{'them' if count > 1 else 'it'} (or /send to send now).")
+
+
+async def flush_album(session):
+    await asyncio.sleep(2.5)
+    ATTACH.pop("flush", None)
+    if ATTACH.get("caption"):
+        await send_attachments(ATTACH.pop("caption"), session)
+    elif ATTACH.get("paths"):
+        count = len(ATTACH["paths"])
+        note(f"[{session}] 📎 {count} files attached. Your next message goes with them (or /send).")
+
+
+async def send_attachments(text, target):
+    session = target or ATTACH.get("session")
+    paths = list(ATTACH.get("paths") or [])
+    if not paths:
+        return say("Nothing attached. Send a photo or a file first.")
+    if time.time() - ATTACH.get("t", 0) > ATTACH_TTL:
+        ATTACH.clear()
+        return say("The attached files expired (10 min). Send them again.")
+    ask = clean_text(text) or "I sent you this from my phone. Look at it and tell me what you see."
+    if ask[0] in "!&#":  # same rule as typed text: "!" would run a shell command in the input box
+        return say(f"Refused: a message starting with {ask[0]} could run outside the agent's prompt.")
+    # One line: a line break typed into the agent's input box would submit the message early.
+    prompt = f"{ask} (Attached from my phone, open with your file tools: {' '.join(paths)})"
+    state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
+    if state != "idle":
+        return say(f"[{session}] {REFUSE[state]} Your files stay attached: /send when it is free.")
+    ATTACH.clear()
+    await deliver(session, prompt)
+
+
+# ---- voice notes (optional add-on: agb voice-setup) ---------------------------------
+# Transcribed on this Mac with whisper.cpp. The phone sees what was heard and taps Send, so a
+# mis-heard command never reaches the agent on its own.
+
+VOICE_MAX_SECONDS = 300
+VOICES = {}  # id -> {"session", "text", "t"}
+
+
+def voice_conf():
+    try:
+        with open(os.path.join(RUN_DIR, "voice.json")) as f:
+            conf = json.load(f)
+        return conf if all(os.path.exists(conf.get(k, "")) for k in ("whisper", "ffmpeg", "model")) else None
+    except (OSError, ValueError):
+        return None
+
+
+def transcribe(conf, audio):
+    """ffmpeg -> 16 kHz mono wav -> whisper-cli -> text. Runs in a thread."""
+    import subprocess
+    wav = audio + ".wav"
+    try:
+        subprocess.run([conf["ffmpeg"], "-y", "-loglevel", "error", "-i", audio, "-ar", "16000", "-ac", "1", wav],
+                       check=True, timeout=60, capture_output=True)
+        subprocess.run([conf["whisper"], "-m", conf["model"], "-f", wav, "-l", "auto", "-nt", "-np",
+                        "-otxt", "-of", audio], check=True, timeout=180, capture_output=True)
+        with open(audio + ".txt") as f:
+            return " ".join(f.read().split())
+    except (subprocess.SubprocessError, OSError) as e:
+        log.warning("transcription failed: %s", type(e).__name__)
+        return None
+    finally:
+        for extra in (wav, audio + ".txt"):
+            if os.path.exists(extra):
+                os.remove(extra)
+
+
+async def take_voice(client, message, target):
+    conf = voice_conf()
+    if not conf:
+        return say("🎙 Voice notes are off on this Mac. To turn them on, run  agb voice-setup  at the Mac "
+                   "(installs speech-to-text, about 500 MB).")
+    info = message.get("voice") or message.get("audio")
+    if (info.get("duration") or 0) > VOICE_MAX_SECONDS:
+        return say(f"That voice note is over {VOICE_MAX_SECONDS // 60} minutes. Send a shorter one.")
+    session = target or active_session()
+    if not session or session not in tmuxctl.shared_names():
+        return say(NO_SESSION)
+    path = await download(client, info["file_id"], session, "voice.oga")
+    if not path:
+        return say("Could not download that voice note from Telegram. Try again.")
+    note(f"[{session}] 🎙 Listening…")
+    text = await asyncio.to_thread(transcribe, conf, path)
+    if not text:
+        return say(f"[{session}] 🎙 Could not make out any words. Try again, or type it.")
+    voice_id = secrets.token_hex(2)
+    VOICES[voice_id] = {"session": session, "text": text, "t": time.time()}
+    say(f"[{session}] 🎙 Heard:\n“{text}”",
+        buttons=[[{"text": "✅ Send", "callback_data": f"v:{voice_id}:s"},
+                  {"text": "❌ Cancel", "callback_data": f"v:{voice_id}:c"}]])
+
+
+async def voice_tap(voice_id, choice):
+    entry = VOICES.get(voice_id)
+    if not entry or time.time() - entry["t"] > ATTACH_TTL:
+        VOICES.pop(voice_id, None)
+        return "This voice note is no longer waiting.", "expired"
+    if choice == "c":
+        VOICES.pop(voice_id, None)
+        return "Cancelled.", "cancelled"
+    session, text = entry["session"], clean_text(entry["text"])
+    if text[:1] in tuple("!&#"):
+        VOICES.pop(voice_id, None)
+        return "Refused: it starts with a character that could run outside the agent.", "refused"
+    state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
+    if state != "idle":
+        return f"{session} is {state}. Tap Send again when it is free.", None
+    VOICES.pop(voice_id, None)
+    await deliver(session, text)
+    return "Sent.", "sent"
+
+
+async def handle_tg_update(client, update):
+    if "callback_query" in update:
+        return await handle_tg_callback(client, update["callback_query"])
+    message = update.get("message")
+    if not message:
+        return
+    chat = message.get("chat", {})
+    text = message.get("text") or ""
+    paired = tg_chat()
+    if not paired:
+        return await try_pair(client, chat, text)
+    if str(chat.get("id")) != paired:
+        log.warning("ignored a Telegram message from a chat that is not paired")
+        return
+    inserted = DB.execute("insert or ignore into seen_msg_ids values(?,?)",
+                          (f"tg:{update.get('update_id')}", time.time()))
+    if inserted.rowcount == 0:
+        return
+    kv_set("last_inbound", time.time())
+    if time.time() - int(message.get("date", 0)) > MAX_MESSAGE_AGE:
+        STALE["count"] += 1  # summarised once per poll by telegram_loop, not one reply each
+        return
+    target = session_of_reply(message.get("reply_to_message") or {})
+    if message.get("voice") or message.get("audio"):
+        return await take_voice(client, message, target)
+    if attachment_of(message):
+        return await take_attachment(client, message, target)
+    if not text:
+        return say("That kind of message is not supported yet. Send text, a photo or a file.")
+    text = re.sub(r"^(/\w+)@\w+", r"\1", text.strip())  # /list@MyBot -> /list
+    if text.lower() in ("/start", "/pair") or text.lower().startswith("/pair "):
+        text = "/help"
+    if await take_pin(client, message, text):
+        return
+    if take_typed_answer(text):
+        return
+    if ATTACH.get("paths") and not text.startswith("/"):
+        return await send_attachments(text, target)
+    if text.lower() == "/send":
+        return await send_attachments("", target)
+    await handle_text(text, target=target)
+
+
+async def telegram_loop():
+    offset = int(kv_get("tg_offset", "0") or 0)
+    async with httpx.AsyncClient(timeout=TG_POLL + 15) as client:
+        await tg_call(client, "deleteWebhook")  # getUpdates refuses to work while a webhook is set
+        await tg_call(client, "setMyCommands",
+                      commands=[{"command": c, "description": d} for c, d in TG_COMMANDS])
+        while True:
+            try:
+                r = await client.post(tg_url("getUpdates"), json={
+                    "offset": offset, "timeout": TG_POLL,
+                    "allowed_updates": ["message", "callback_query"]})
+                data = r.json()
+            except (httpx.HTTPError, ValueError) as e:
+                log.warning("telegram poll failed: %s", type(e).__name__)
+                await asyncio.sleep(min(5, TG_ERROR_WAIT))
+                continue
+            if not data.get("ok"):
+                code = data.get("error_code")
+                # 401 bad token, 409 another bridge is polling the same bot.
+                log.warning("telegram poll error %s: %s", code, data.get("description", "")[:120])
+                await asyncio.sleep(TG_AUTH_WAIT if code == 401 else TG_ERROR_WAIT)
+                continue
+            for update in data.get("result", []):
+                offset = max(offset, update["update_id"] + 1)
+                kv_set("tg_offset", offset)  # saved first: a crashing update is never replayed
+                try:
+                    await handle_tg_update(client, update)
+                except Exception:
+                    log.exception("telegram update handling failed")
+            if STALE["count"]:
+                n, STALE["count"] = STALE["count"], 0
+                say(f"Ignored {n} message{'s' if n > 1 else ''} older than 5 minutes (sent while the bridge "
+                    "was off or the Mac was asleep). Send again if you still want it.")
+
+
+# ---- public port ------------------------------------------------------------
+
+public_app = App()
+
+
+@public_app.get("/webhook")
+async def webhook_verify(request: Request):
+    q = request.query_params
+    if VERIFY_TOKEN and q.get("hub.mode") == "subscribe" and hmac.compare_digest(
+            q.get("hub.verify_token", ""), VERIFY_TOKEN):
+        return PlainTextResponse(q.get("hub.challenge", ""))
+    raise HTTPException(403)
+
+
+@public_app.post("/webhook")
+async def webhook(request: Request):
+    raw = await request.body()
+    expected = "sha256=" + hmac.new(APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    if not APP_SECRET or not hmac.compare_digest(request.headers.get("x-hub-signature-256", ""), expected):
+        raise HTTPException(403)
+    data = json.loads(raw)
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            for status in change.get("value", {}).get("statuses", []):
+                note_status(status)
+            for message in change.get("value", {}).get("messages", []):
+                try:
+                    await handle_message(message)
+                except Exception:
+                    log.exception("message handling failed")
+    return JSONResponse({"ok": True})
+
+
+# ---- startup ----------------------------------------------------------------
+
+def setup():
+    global DB, HOOK_TOKEN
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    token_path = os.path.join(RUN_DIR, "hook_token")
+    if not os.path.exists(token_path):
+        fd = os.open(token_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32))
+    with open(token_path) as f:
+        HOOK_TOKEN = f.read().strip()
+    DB = sqlite3.connect(DB_PATH, isolation_level=None)
+    DB.row_factory = sqlite3.Row
+    DB.execute("pragma journal_mode=wal")
+    DB.executescript(SCHEMA)
+    have = [r["name"] for r in DB.execute("pragma table_info(outbox)")]
+    for column in ("buttons", "fmt", "kind", "filename", "caption"):
+        if column not in have:
+            DB.execute(f"alter table outbox add column {column} text")
+    # A hook waiting on an old process lost its connection, so its prompt is back at the terminal.
+    DB.execute("update approvals set status='orphaned' where status='pending'")
+    DB.execute("delete from seen_msg_ids where t < ?", (time.time() - 7 * 86400,))
+    for folder, _, files in os.walk(os.path.join(RUN_DIR, "inbox")):
+        for name in files:  # files from the phone are kept for a week
+            path = os.path.join(folder, name)
+            if os.path.getmtime(path) < time.time() - 7 * 86400:
+                os.remove(path)
+    if TRANSPORT == "telegram":
+        required = (("TELEGRAM_BOT_TOKEN", TG_TOKEN),)
+        if not tg_chat():
+            new_pair_code()
+        elif os.path.exists(pair_code_path()):
+            os.remove(pair_code_path())
+    else:
+        required = (("WHATSAPP_APP_SECRET", APP_SECRET), ("WHATSAPP_VERIFY_TOKEN", VERIFY_TOKEN),
+                    ("WHATSAPP_TOKEN", WA_TOKEN), ("WHATSAPP_PHONE_ID", WA_PHONE_ID),
+                    ("MY_WHATSAPP_NUMBER", MY_NUMBER))
+    log.info("transport: %s", TRANSPORT)
+    missing = [k for k, v in required if not v]
+    if missing:
+        log.warning("not set yet: %s", ", ".join(missing))
+
+
+async def serve():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    setup()
+    apps = [(hook_app, HOOK_PORT)]
+    if TRANSPORT == "whatsapp":
+        apps.append((public_app, PUBLIC_PORT))
+    servers = [http_serve(app, "127.0.0.1", port) for app, port in apps]
+    log.info("listening on 127.0.0.1:%s", ", ".join(str(port) for _, port in apps))
+    workers = [asyncio.create_task(outbox_loop()), asyncio.create_task(agy_watch_loop())]
+    if TRANSPORT == "telegram" and TG_TOKEN:
+        workers.append(asyncio.create_task(telegram_loop()))
+        kv_set("board_text", "")  # redraw the board after every start (it may say "bridge off")
+        workers.append(asyncio.create_task(board_loop()))
+    try:
+        await asyncio.gather(*servers)
+    finally:
+        for w in workers:
+            w.cancel()
+
+
+def run():
+    config.ensure_home()
+    asyncio.run(serve())
+
+
+if __name__ == "__main__":
+    run()

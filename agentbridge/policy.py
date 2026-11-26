@@ -1,0 +1,208 @@
+"""Remote block list, checked in the PreToolUse hook so it works in auto and manual
+mode and even when the bridge is down. Command matching is best effort: it stops
+ordinary dangerous commands, not code written to get around it."""
+import os
+import re
+
+_PKG = os.path.dirname(os.path.realpath(__file__))
+# A source checkout (pyproject.toml next to the package) is protected as a whole.
+ROOT = os.path.dirname(_PKG) if os.path.exists(os.path.join(os.path.dirname(_PKG), "pyproject.toml")) else _PKG
+DATA = os.path.realpath(os.path.expanduser(os.environ.get("AGENTBRIDGE_HOME", "~/.agentbridge")))
+ROOTS = (ROOT, DATA)  # the bridge's code and its data (PIN, tokens, turn markers) are off limits
+
+CREDS = (r"(\.env\b(?!\.example)|\.ssh/|\.aws/|\.gnupg/|\.netrc\b|\.npmrc\b|\.pypirc\b"
+         r"|\bcredentials(\.json)?\b|\bid_(rsa|ed25519|ecdsa)\b|\.pem\b|\.p12\b|/Keychains?/)")
+SELF = r"(\.claude/settings|\bhooks\.json\b)"
+
+BASH_RULES = [
+    (r"\brm\s+(-\S+\s+)*-[a-zA-Z]*[rR]", "recursive delete"),
+    (r"\brm\b.*\s--recursive\b", "recursive delete"),
+    (r"\bfind\b.*\s-delete\b", "find -delete"),
+    (r"\bxargs\b.*\brm\b", "xargs rm"),
+    (r"\b(sudo|doas)\b|\bsu\s+-", "root access"),
+    (r"\bgit\b(\s+-\S+(\s+\S+)?)*\s+push\b", "git push"),
+    (r"\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-\S*f|\bgit\s+branch\s+-D\b", "destructive git"),
+    (r"\b(curl|wget)\b.*\|\s*(sudo\s+)?(\S*/)?(ba|z|da|k|fi)?sh\b", "pipe to shell"),
+    (r"\b(curl|wget)\b.*\|\s*(\S*/)?(python\d?(\.\d+)?|node|perl|ruby)\b", "pipe to interpreter"),
+    (r"\bbase64\b.*\|\s*(ba|z)?sh\b", "pipe to shell"),
+    (r"\bchmod\s+(-\S+\s+)*0?777\b|\bchown\s+-R\b", "broad permission change"),
+    (r"\bmkfs\b|\bdd\b.*\bof=/dev/|\bdiskutil\s+erase", "disk write"),
+    (r"\blaunchctl\b|\bcsrutil\b|\bspctl\b|\bsecurity\s+(find|dump|delete)-", "system change"),
+    (r"\btmux\b", "tmux from inside a bridged session"),
+    (r"dangerously-skip-permissions|\bbypassPermissions\b", "permission bypass"),
+    (CREDS, "credential file"),
+    (SELF, "bridge or Claude settings"),
+]
+
+PATH_KEYS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
+             "NotebookEdit": "notebook_path", "Read": "file_path"}
+WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+
+
+def _inside(path, base):
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
+PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$", re.M)
+PATCH_MOVE = re.compile(r"^\*\*\* Move to: (.+?)\s*$", re.M)
+
+
+def _patch_paths(tool_input):
+    """codex edits files with a patch ("*** Update File: path"); find every path it touches,
+    whatever the tool or field is called."""
+    paths = []
+    for value in tool_input.values():
+        if isinstance(value, str) and "*** " in value:
+            paths += PATCH_FILE.findall(value) + PATCH_MOVE.findall(value)
+    return paths
+
+
+def check(tool, tool_input, project, scratch=""):
+    """Return a reason string to block, or None to let normal permissions decide."""
+    if tool != "Bash":
+        for raw in _patch_paths(tool_input):
+            reason = check("Write", {"file_path": raw}, project, scratch)
+            if reason:
+                return reason
+    if tool == "Bash":
+        command = tool_input.get("command", "")
+        if isinstance(command, list):
+            command = " ".join(map(str, command))
+        if any(root in command for root in ROOTS) or "~/.agentbridge" in command or ".agentbridge/" in command:
+            return "touches AgentBridge itself"
+        for pattern, reason in BASH_RULES:
+            if re.search(pattern, command):
+                return reason
+        return None
+
+    key = PATH_KEYS.get(tool)
+    if not key:
+        return None
+    raw = tool_input.get(key, "")
+    path = os.path.realpath(os.path.join(project, os.path.expanduser(raw)))
+    if re.search(CREDS, path):
+        return "credential file"
+    if tool in WRITE_TOOLS:
+        if any(_inside(path, root) and not _inside(os.path.realpath(project), root) for root in ROOTS):
+            return "touches AgentBridge itself"
+        if re.search(SELF, path):
+            return "bridge or Claude settings"
+        allowed = [os.path.realpath(project)]
+        if scratch:
+            allowed.append(os.path.realpath(scratch))
+        if not any(_inside(path, a) for a in allowed):
+            return "write outside the project"
+    return None
+
+
+# ---- who started this turn: the phone or the Mac --------------------------------------
+# The block list protects against remote control, so it only applies to turns the phone
+# started. The bridge leaves a marker just before it types a phone message; the agent's
+# prompt hook turns that into the turn's origin. Unknown origin counts as the phone.
+REMOTE_WINDOW = 120  # seconds between the bridge typing a message and the agent's prompt hook
+
+
+def _safe(session):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", session)
+
+
+def mark_remote(run_dir, session, text):
+    """Bridge: about to type `text` (from the phone) into `session`."""
+    import json, time
+    path = os.path.join(run_dir, "remote", _safe(session))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"t": time.time(), "text": " ".join((text or "").split())}, f)
+
+
+def _pending(run_dir, session):
+    import json
+    try:
+        with open(os.path.join(run_dir, "remote", _safe(session))) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def note_prompt(run_dir, session):
+    """Prompt hook (claude, codex): record whether this turn came from the phone."""
+    import time
+    pending = _pending(run_dir, session)
+    remote = bool(pending) and time.time() - pending.get("t", 0) < REMOTE_WINDOW
+    if pending:
+        try:
+            os.remove(os.path.join(run_dir, "remote", _safe(session)))
+        except OSError:
+            pass
+    path = os.path.join(run_dir, "turns", _safe(session))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "w") as f:
+        f.write("remote" if remote else "local")
+    return remote
+
+
+def turn_is_remote(run_dir, session, last_user_input=None):
+    """Tool hook: apply the block list? Yes unless this turn is known to come from the Mac.
+    agy has no prompt hook, but every tool call carries the prompt that started the turn."""
+    import time
+    if last_user_input is not None:
+        pending = _pending(run_dir, session)
+        if not pending:
+            return False
+        return (pending.get("text") == " ".join(last_user_input.split())
+                or time.time() - pending.get("t", 0) < REMOTE_WINDOW)
+    try:
+        with open(os.path.join(run_dir, "turns", _safe(session))) as f:
+            return f.read().strip() != "local"
+    except OSError:
+        return True
+
+
+# ---- emergency unlock (PIN from the phone) --------------------------------------------
+# While a session is unlocked, phone turns skip the block list, except these: they would let
+# an unlock make itself permanent or take over other sessions.
+NEVER_UNLOCKED = {"bridge or Claude settings", "touches AgentBridge itself", "permission bypass",
+                  "tmux from inside a bridged session"}
+UNLOCK_MAX_MIN = 60
+
+
+def unlock_path(run_dir, session):
+    return os.path.join(run_dir, "unlock", _safe(session))
+
+
+def unlocked_until(run_dir, session):
+    import json, time
+    try:
+        with open(unlock_path(run_dir, session)) as f:
+            until = float(json.load(f).get("until", 0))
+    except (OSError, ValueError):
+        return 0
+    return until if until > time.time() else 0
+
+
+def pin_path(run_dir):
+    return os.path.join(run_dir, "pin.json")
+
+
+def pin_hash(pin, salt):
+    import hashlib
+    return hashlib.scrypt(pin.encode(), salt=salt, n=2 ** 14, r=8, p=1).hex()
+
+
+def set_pin(run_dir, pin):
+    import json, secrets
+    salt = secrets.token_bytes(16)
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    fd = os.open(pin_path(run_dir), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"salt": salt.hex(), "hash": pin_hash(pin, salt)}, f)
+
+
+def pin_ok(run_dir, pin):
+    import hmac, json
+    try:
+        with open(pin_path(run_dir)) as f:
+            stored = json.load(f)
+        return hmac.compare_digest(pin_hash(pin, bytes.fromhex(stored["salt"])), stored["hash"])
+    except (OSError, ValueError, KeyError):
+        return False

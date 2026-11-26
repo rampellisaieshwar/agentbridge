@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Driver contract: every driver offers the functions the bridge uses; launchd plist content.
+Run: .venv/bin/python tests/test_drivers.py"""
+import os, plistlib, sys, tempfile
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("AGENTBRIDGE_HOME", tempfile.mkdtemp(prefix="ab-home-"))  # never the real ~/.agentbridge
+sys.path.insert(0, ROOT)
+from agentbridge import drivers
+from agentbridge.drivers import launchd
+RESULTS = []
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, bool(ok)))
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  -> {detail}"), flush=True)
+
+
+missing = [f for f in drivers.TERMINAL_API if not callable(getattr(drivers.terminal, f, None))]
+check("terminal driver (tmux) has the whole contract", not missing, missing)
+missing = [f for f in drivers.SERVICE_API if not callable(getattr(drivers.service, f, None))]
+check("service driver (launchd) has the whole contract", not missing, missing)
+
+calls = []
+launchd.PLIST = os.path.join(tempfile.mkdtemp(), "LaunchAgents", "x.plist")
+launchd._launchctl = lambda *a: calls.append(a) or type("R", (), {"returncode": 0, "stdout": "state = running\npid = 7", "stderr": ""})()
+launchd.install(["/opt/homebrew/bin/agentbridge", "bridge"], "/tmp/x/logs/bridge.log", "/tmp/x & y")
+plist = plistlib.load(open(launchd.PLIST, "rb"))
+check("plist runs the bridge under caffeinate (keeps the Mac awake)",
+      plist["ProgramArguments"] == ["/usr/bin/caffeinate", "-i", "/opt/homebrew/bin/agentbridge", "bridge"], plist)
+check("plist: start at login, restart if it dies", plist["RunAtLoad"] and plist["KeepAlive"])
+check("plist: special characters escaped", plist["WorkingDirectory"] == "/tmp/x & y")
+check("install enables before starting", [c[0] for c in calls].index("enable") < [c[0] for c in calls].index("bootstrap"), calls)
+calls.clear(); launchd.stop()
+check("stop disables (stays off after restart) and stops", [c[0] for c in calls][:2] == ["disable", "bootout"], calls)
+
+bad = [n for n, ok in RESULTS if not ok]
+print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
+sys.exit(1 if bad else 0)

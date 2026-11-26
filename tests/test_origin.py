@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Block list only for turns started from the phone. Real hook.py, no bridge needed.
+Run: .venv/bin/python tests/test_origin.py"""
+import json, os, subprocess, sys, tempfile, time
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("AGENTBRIDGE_HOME", __import__("tempfile").mkdtemp(prefix="ab-home-"))  # never the real ~/.agentbridge
+sys.path.insert(0, ROOT)
+from agentbridge import policy
+RUN = tempfile.mkdtemp(prefix="ab-origin-")
+RESULTS = []
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, bool(ok)))
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  -> {str(detail)[:300]}"), flush=True)
+
+
+def hook(payload, agent="claude", session="s1"):
+    env = {**os.environ, "AB_AGENT": agent, "AGENTBRIDGE_SESSION": session, "AB_PROJECT": "/Users/x/proj",
+           "AB_RUN_DIR": RUN, "AB_HOOK_PORT": "1"}
+    return subprocess.run([ROOT + "/.venv/bin/agentbridge-hook"], input=json.dumps(payload),
+                          capture_output=True, text=True, env=env, timeout=20).stdout.strip()
+
+
+RM = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}}
+PUSH = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git push origin main"}}
+BRIDGE_EDIT = {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+               "tool_input": {"file_path": ROOT + "/agentbridge/bridge.py"}}
+PROMPT = {"hook_event_name": "UserPromptSubmit", "prompt": "do it"}
+denied = lambda out: "deny" in out
+
+print("--- claude / codex")
+check("no turn recorded yet -> treated as phone, rm -rf blocked", denied(hook(RM)))
+hook(PROMPT)  # typed at the Mac: no marker from the bridge
+check("typed at the Mac -> rm -rf allowed", hook(RM) == "")
+check("typed at the Mac -> git push allowed", hook(PUSH) == "")
+check("typed at the Mac -> editing the bridge allowed", hook(BRIDGE_EDIT) == "")
+policy.mark_remote(RUN, "s1", "do it")
+hook(PROMPT)  # the bridge typed it
+check("sent from the phone -> rm -rf blocked", denied(hook(RM)))
+check("sent from the phone -> git push blocked", denied(hook(PUSH)))
+check("sent from the phone -> editing the bridge blocked", denied(hook(BRIDGE_EDIT)))
+check("phone marker used up: next Mac prompt is local again", (hook(PROMPT), hook(RM))[1] == "")
+m = os.path.join(RUN, "remote", "s1"); policy.mark_remote(RUN, "s1", "x")
+d = json.load(open(m)); d["t"] -= 600; json.dump(d, open(m, "w"))
+hook(PROMPT)
+check("stale phone marker (10 min old) does not taint a Mac prompt", hook(RM) == "")
+check("sessions are independent", denied(hook(RM, session="other")))
+
+print("--- agy (no prompt hook: uses the prompt carried by each tool call)")
+def agy(cmd, last):
+    return hook({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                 "lastUserInput": last, "cwd": "/Users/x/proj"}, agent="agy", session="a1")
+check("agy typed at the Mac -> rm -rf allowed (no output)", agy("rm -rf build", "clean up") == "")
+policy.mark_remote(RUN, "a1", "clean   up\nplease")
+check("agy prompt from the phone -> rm -rf blocked", denied(agy("rm -rf build", "clean up please")))
+m = os.path.join(RUN, "remote", "a1"); d = json.load(open(m)); d["t"] -= 600; json.dump(d, open(m, "w"))
+check("agy: same phone prompt still running 10 min later -> still blocked", denied(agy("rm -rf build", "clean up please")))
+check("agy: a different prompt typed at the Mac -> allowed", agy("rm -rf build", "something else") == "")
+
+bad = [n for n, ok in RESULTS if not ok]
+print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
+sys.exit(1 if bad else 0)

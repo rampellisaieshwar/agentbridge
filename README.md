@@ -1,0 +1,146 @@
+# AgentBridge
+
+AgentBridge lets you reach Claude Code (`claude`), Codex (`codex`), and Antigravity CLI (`agy`) sessions running on your Mac from Telegram.
+
+The bridge runs locally on your Mac and long-polls the Telegram Bot API over outbound HTTPS only—no public port, webhook, or tunnel is required. The CLI is installed as both `agentbridge` and `agb`.
+
+## Requirements
+
+- macOS
+- Homebrew
+- `tmux` (`agentbridge setup` can install it with Homebrew if missing)
+- Python 3.10+
+- At least one agent CLI on `PATH`: `claude`, `codex`, or `agy`
+- A Telegram account
+
+## Install
+
+AgentBridge is currently distributed from a private Homebrew tap:
+
+```sh
+brew tap rampellisaieshwar/agentbridge https://github.com/rampellisaieshwar/homebrew-agentbridge
+brew install agentbridge
+agentbridge setup
+```
+
+Or from PyPI (macOS; install tmux yourself first, e.g. `brew install tmux`):
+
+```sh
+pipx install agentbridge-tg
+agentbridge setup
+```
+
+## What setup does
+
+`agentbridge setup` is an interactive wizard (safe to re-run; completed steps are detected and confirmed):
+
+1. **Check the Mac** — verifies `tmux` (offering `brew install tmux` if missing) and checks which of `claude`, `codex`, and `agy` are on `PATH`.
+2. **Telegram bot** — guides you through creating a bot with `@BotFather`, validates the token against Telegram, and stores it in the macOS Keychain (falling back to `~/.agentbridge/config.env` only if the Keychain is unavailable).
+3. **Background service** — installs and starts a `launchd` user agent (`com.agentbridge.bridge`) under `caffeinate -i` so the bridge starts at login and prevents idle sleep while on.
+4. **Pair your phone** — prints a one-time 6-digit `/pair <code>` command generated on the Mac and waits until you send it from a private Telegram chat.
+5. **Optional features** — asks before enabling each one:
+   - Shell aliases in `~/.zshrc` (or `~/.bashrc` for bash, backing up the file to `*.agentbridge-backup` first) so `claude` and `codex` start bridged.
+   - If `agy` is installed: installs the local `agentbridge` `agy` plugin and adds the `agy` alias.
+   - Unlock PIN (`agb pin`).
+   - Local voice-note transcription (`agb voice-setup`, ~500 MB).
+6. **Test message** — sends a confirmation message to the paired Telegram chat.
+
+## Daily use
+
+With shell aliases enabled, running `claude`, `codex`, or `agy` starts the agent inside a bridged tmux session named after the current directory and attaches to it. Non-interactive invocations (subcommands, `-p`/`--help`/`--version`, pipes, nested tmux, permission-bypass flags, `--settings`, or the bridge's own directory) pass straight through to the plain CLI unbridged.
+
+To start a normal unbridged session at any time, bypass the alias:
+
+```sh
+command claude
+```
+
+Bridged tmux sessions display a clickable status bar with `ON` / `OFF` (bridge toggle) and `private` (per-session visibility toggle).
+
+### CLI commands
+
+| Command | Description |
+| --- | --- |
+| `agb on` / `agb off` | Start or stop the background bridge (`agb off` keeps it off after restart and releases keep-awake; sessions keep running). |
+| `agb status` | Show bridge state, token location, bot/pairing status, and running sessions. |
+| `agb list` | List bridged sessions with state, mode, and `shared`/`private`. |
+| `agb attach <name>` | Attach your terminal to a bridged session. |
+| `agb kill <name>` | Kill a bridged tmux session. |
+| `agb private <name>` / `agb share <name>` | Hide a session from the phone or share it again (sessions start shared). |
+| `agb token [--clear]` | Set or remove the Telegram bot token. |
+| `agb pin [--clear]` | Set or remove the 4–32 character unlock PIN (Mac-only). |
+| `agb voice-setup [--remove] [--model small\|base]` | Install or remove local speech-to-text for voice notes (`whisper-cpp`, `ffmpeg`, and model). |
+| `agb agy-setup [--remove]` | Install or remove the `agentbridge` `agy` plugin (inert outside bridged sessions). |
+
+Other utility commands: `agb toggle`, `agb new <name> <dir> [--mode manual|auto]`, `agb logs`, `agb pair`, `agb unpair`, `agb bridge` (foreground), and `agb service install|uninstall|status`.
+
+## Phone commands
+
+Send these in the paired Telegram chat (also shown by `/help`):
+
+| Command | Description |
+| --- | --- |
+| `/list` | List shared sessions with buttons to select or watch/unwatch them. |
+| `/use <name>` | Pick the active session. |
+| `/watch <name>\|all` / `/unwatch <name>\|all` | Forward replies from Mac-started turns for a session (or all); `/watching` shows the list. |
+| `/unlock <name> [min]` / `/lock <name>\|all` | Temporarily relax the block list for a session with your PIN (default 15 min, max 60 min). |
+| `/board` | Refresh and re-pin the live sessions board. |
+| `/status` | Show the active session's state, mode, and last hook event. |
+| `/log [n]` | Show the last `n` terminal lines (default 30, max 200). |
+| `/stop` | Send `Esc` to the active session. |
+| `/mode auto\|manual` | Switch permission mode (Claude sessions only, when idle). |
+| `/queue <text>` | Queue a message to send once the session becomes idle. |
+| `y <id>` / `n <id>` | Allow or deny a pending approval (or tap the inline buttons). |
+| `/send` | Send previously attached photos/files without adding text. |
+
+Any other plain text is sent to the active session when idle, or reply to a session's message to address that session directly. Messages starting with `!`, `&`, or `#` are refused so they cannot trigger shell escapes in the agent prompt. Replies longer than four Telegram chunks are sent as the first chunk plus a `.md` attachment.
+
+- **Photos and files**: downloaded to `~/.agentbridge/run/inbox/<session>/` (up to 20 MB, kept 7 days) and passed as file paths in the prompt. With a caption (or album with caption), they send right away; without one, they wait up to 10 minutes for your next message or `/send`.
+- **Voice notes (opt-in)**: after `agb voice-setup`, voice notes (up to 5 minutes) are transcribed locally with `whisper.cpp` + `ffmpeg`. The bot shows the transcript with **Send** and **Cancel** buttons so nothing reaches the agent unreviewed.
+- **Approvals and questions**: tool permission prompts (via the `PermissionRequest` hook for Claude/Codex, and screen polling for `agy`) arrive with **Allow** / **Deny** buttons and expire after 10 minutes. Claude's `AskUserQuestion` prompts arrive with inline option buttons (single or multi-select) plus **Type my own**. Answering at either the Mac or the phone settles the prompt.
+- **Watch mode**: quiet by default. Replies to phone-started turns, approvals, and questions always arrive; `/watch` also forwards replies, notifications, and session-end notices from turns started at the Mac.
+- **Pinned board**: a single pinned message listing shared sessions (state, agent, watch icon, unlock status), edited in place every 10 seconds when anything changes.
+
+## Security model
+
+- **Single paired private chat**: pairing requires a 6-digit code generated on the Mac (locks after 5 wrong tries). Group chats and all other chats are ignored.
+- **Remote-only block list**: enforced locally in the `PreToolUse` hook (fails closed even if the bridge is down, in both manual and auto modes). It applies **only to turns started from the phone** (or turns of unknown origin); turns typed at the Mac are unaffected. Command matching is regex-based best effort, not a sandbox. Blocked actions:
+  - Destructive commands: recursive deletes (`rm -r`, `find -delete`, `xargs rm`), `git push`, `git reset --hard`, `git clean -f`, `git branch -D`, `chmod 777`, `chown -R`, raw disk writes (`mkfs`, `dd of=/dev/`, `diskutil erase`).
+  - Privilege/system/shell escapes: `sudo`/`doas`/`su -`, piping `curl`/`wget`/`base64` to shells or interpreters, `launchctl`, `csrutil`, `spctl`, `security find/dump/delete`, `tmux`, and permission-bypass flags.
+  - Sensitive paths: reading or writing credential files (`.env`, `.ssh/`, `.aws/`, `.gnupg/`, `.netrc`, `.npmrc`, `.pypirc`, private keys, Keychains), writing outside the project directory (including Codex patches), and modifying AgentBridge or `.claude/settings` / `hooks.json`.
+  - Sessions opened inside AgentBridge's own code or data folder are never bridged.
+- **PIN unlock**: set only at the Mac (`agb pin`, stored as an `scrypt` hash in `~/.agentbridge/run/pin.json`). `/unlock` deletes your PIN message from Telegram immediately, pauses 15 minutes after 3 wrong tries, and disables unlock after 6 wrong tries until `agb pin` is run again. Every action executed under unlock is reported to Telegram. Even while unlocked, four categories **always stay blocked**:
+  - Touching AgentBridge itself
+  - Modifying bridge or Claude settings (`.claude/settings`, `hooks.json`)
+  - Permission-bypass flags (`dangerously-skip-permissions`, `bypassPermissions`)
+  - Running `tmux` from inside a bridged session
+- **Token storage**: the Telegram bot token is stored in the macOS Keychain via `security -i` (stdin, avoiding process-list exposure), falling back to `0600` `~/.agentbridge/config.env` only if Keychain is unavailable.
+- **Transport encryption**: Telegram bot chats are **not** end-to-end encrypted; messages pass through Telegram's servers. Outbound text runs best-effort secret redaction (API keys, JWTs, bearer tokens, env assignments, long hex/random blobs).
+- **Data folder**: all mutable state lives in `~/.agentbridge` (`0700`, overridable via `AGENTBRIDGE_HOME`): `config.env`, `agentbridge.db`, `run/` (hook token, pairing code, PIN hash, turn markers, inbox, rendered hooks), `logs/bridge.log`, and optional `models/`.
+
+## Uninstall
+
+```sh
+agb service uninstall
+agb agy-setup --remove          # if agy was bridged
+agb voice-setup --remove        # if voice notes were enabled (optional: brew uninstall whisper-cpp ffmpeg)
+agb token --clear
+brew uninstall agentbridge
+rm -rf ~/.agentbridge
+```
+
+Then remove the `# AgentBridge` alias lines from `~/.zshrc` (or `~/.bashrc`), and optionally run `brew untap rampellisaieshwar/agentbridge`.
+
+## Architecture
+
+- **Bridge** (`agentbridge/bridge.py`): local FastAPI/uvicorn server bound to `127.0.0.1:8788` (`/hook`, authenticated by a per-install token in `~/.agentbridge/run/hook_token`).
+- **Background loops**: inside the bridge process, async loops handle Telegram Bot API long-polling, SQLite-backed outbox retries, pinned-board edits, and `agy` screen-prompt polling.
+- **Hooks** (`agentbridge/hook.py`, `agentbridge/policy.py`): `agentbridge-hook` is attached per session for Claude (`--settings`), inline TOML for Codex (`-c hooks={...}`), and via a local plugin for `agy` (inert unless `AGENTBRIDGE_SESSION` is set).
+- **Hook flow**: `PreToolUse` enforces the remote block list locally before any tool runs; `PermissionRequest` and lifecycle hooks (`Stop`, `PostToolUse`, `Notification`, etc.) post to `/hook`.
+- **Terminal driver** (`agentbridge/drivers/tmux.py`): wraps `tmux` (`ab-<name>` sessions) to launch/attach/kill sessions, read terminal state and modes, type prompts, handle `agy` prompts, and render the clickable status bar.
+- **Service driver** (`agentbridge/drivers/launchd.py`): manages the macOS `launchd` user agent (`com.agentbridge.bridge`) running under `caffeinate -i`.
+- **Platform support**: macOS only for now; Linux (`systemd --user` service driver) and Windows (ConPTY terminal + Task Scheduler service drivers) are not supported yet.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

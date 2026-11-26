@@ -1,0 +1,673 @@
+"""agentbridge (short: agb): reach Claude Code, Codex and agy sessions on this Mac from Telegram.
+
+  agb claude|codex|agy [args]  start that agent here, bridged, and attach (alias each to this)
+  agb agy-setup [--remove]     one-time: install the agentbridge agy plugin (agy only)
+  agb new <name> <dir> [--mode manual|auto] [-- extra claude args]
+  agb list
+  agb attach <name>
+  agb kill <name>
+
+  agb on                 turn the bridge on (phone can reach sessions, Mac kept awake)
+  agb off                turn it off (stays off after restart; sessions keep running)
+  agb toggle             switch on<->off (or click ON / OFF in the bottom bar)
+  agb status             on/off, bot, pairing, sessions
+  agb private <name>     hide a session from the phone (or click 'private' in the bar)
+  agb share <name>       show it to the phone again (sessions start shared)
+
+  agb bridge             run the bridge in this terminal (Ctrl+C stops it)
+  agb service install    run the bridge in the background, at login, kept awake
+  agb service uninstall
+  agb service status
+  agb logs               follow the bridge log
+  agb token [--clear]   set the Telegram bot token (kept in the macOS Keychain)
+  agb pin [--clear]      set the PIN that /unlock asks for on the phone
+  agb voice-setup [--remove] [--model small|base]
+                        optional: voice notes from the phone (installs speech-to-text)
+  agb pair               show the Telegram pairing code
+  agb unpair             forget the paired Telegram chat
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+from . import config, policy, setup_wizard
+from .drivers import require_service
+from .drivers import terminal as tmuxctl
+
+HERE = config.PACKAGE_DIR
+PASS_ENV = ("AB_HOOK_PORT", "AB_RUN_DIR", "AB_DB", "AGENTBRIDGE_HOME")
+RUN_DIR = config.RUN_DIR
+LOG = config.LOG_FILE
+
+
+def launcher(name):
+    """Path to one of our commands that survives upgrades: prefer the stable link on PATH
+    (e.g. /opt/homebrew/bin/agentbridge) when it points at this very install."""
+    own = os.path.join(os.path.dirname(sys.executable), name)
+    found = shutil.which(name)
+    if found and os.path.exists(own) and os.path.realpath(found) == os.path.realpath(own):
+        return found
+    return own if os.path.exists(own) else (found or name)
+
+
+# What a click on the bar runs. No $VARIABLES: tmux expands them when it parses the binding.
+CLICK = f"'{launcher('agentbridge')}' click"
+
+
+CLAUDE_EVENTS = [("SessionStart", None), ("UserPromptSubmit", None), ("PreToolUse", None),
+                 ("PostToolUse", None), ("PermissionRequest", 720), ("Notification", None), ("Stop", None),
+                 ("StopFailure", None), ("SessionEnd", None)]
+
+
+def hook_command():
+    return f"'{launcher('agentbridge-hook')}'"
+
+
+def render_hooks():
+    """Claude settings with our hooks, passed with --settings to bridged sessions only."""
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    hooks = {}
+    for event, timeout in CLAUDE_EVENTS:
+        handler = {"type": "command", "command": hook_command()}
+        if timeout:
+            handler["timeout"] = timeout
+        hooks[event] = [{"hooks": [handler]}]
+    path = os.path.join(RUN_DIR, "claude-hooks.json")
+    with open(path, "w") as f:
+        json.dump({"hooks": hooks}, f, indent=1)
+    return path
+
+
+def codex_hooks():
+    """codex reads hooks from config; `-c hooks={...}` (inline TOML) applies them to this session
+    only. Same event names and JSON as Claude, so hook.py serves both. codex asks once to trust
+    new or changed hooks; the command never changes, so that is a one-time click."""
+    def handler(timeout):
+        return '{type="command",command="%s",timeout=%d}' % (hook_command().replace('"', '\\"'), timeout)
+    events = [("SessionStart", 10), ("UserPromptSubmit", 10), ("PreToolUse", 10),
+              ("PermissionRequest", 720), ("PostToolUse", 10), ("Stop", 15)]
+    return "hooks={" + ",".join(f"{e}=[{{hooks=[{handler(t)}]}}]" for e, t in events) + "}"
+
+
+AGY_PLUGIN = "agentbridge"
+
+
+def agy_plugin_dir():
+    """agy has no per-session hooks (and `--add-dir` of a hooks folder makes that folder agy's
+    working directory), so the hooks ship as one agy plugin. hook.py does nothing - prints nothing,
+    which agy treats exactly like no hook - unless AGENTBRIDGE_SESSION is set, which only `agb agy`
+    sets. So every other agy session, and the Antigravity IDE, behave as if it were not there."""
+    root = os.path.join(RUN_DIR, "agy-plugin", AGY_PLUGIN)
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    handler = {"type": "command", "command": hook_command(), "timeout": 20}
+    spec = {"SessionStart": [handler], "Stop": [handler],
+            "PreToolUse": [{"matcher": "*", "hooks": [handler]}],
+            "PostToolUse": [{"matcher": "*", "hooks": [handler]}]}
+    with open(os.path.join(root, "plugin.json"), "w") as f:
+        json.dump({"name": AGY_PLUGIN, "author": "AgentBridge (local)"}, f)
+    with open(os.path.join(root, "hooks.json"), "w") as f:
+        json.dump({"agentbridge": spec}, f, indent=1)
+    return root
+
+
+def agy_plugin_installed():
+    r = subprocess.run(["agy", "plugin", "list"], capture_output=True, text=True, timeout=20)
+    m = re.search(rf"^- {AGY_PLUGIN}( \((\w+)\))?", r.stdout, re.M)
+    return bool(m) and m.group(2) != "disabled"
+
+
+def cmd_agy_setup(a):
+    if a.remove:
+        r = subprocess.run(["agy", "plugin", "uninstall", AGY_PLUGIN], capture_output=True, text=True)
+        print((r.stdout + r.stderr).strip() or "removed")
+        return
+    r = subprocess.run(["agy", "plugin", "install", agy_plugin_dir()], capture_output=True, text=True)
+    print((r.stdout + r.stderr).strip())
+    print("agy sessions started with `agb agy` (or the agy alias) are now bridged. Others are unaffected."
+          "\nUndo any time: agb agy-setup --remove")
+
+
+def hook_args(agent_name):
+    if agent_name == "codex":
+        return ["-c", codex_hooks()]
+    if agent_name == "agy":
+        return []  # hooks come from the agentbridge agy plugin (agb agy-setup)
+    return ["--settings", render_hooks()]
+
+
+def cmd_new(a):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", a.name):
+        sys.exit("name: lowercase letters, digits, - and _ only")
+    directory = os.path.realpath(os.path.expanduser(a.dir))
+    if not os.path.isdir(directory):
+        sys.exit(f"no such directory: {directory}")
+    if inside_bridge(directory):
+        sys.exit("refusing to bridge the bridge's own folder: its sessions could edit the bridge")
+    if tmuxctl.alive(a.name):
+        sys.exit(f"session {a.name} already exists")
+    if any("dangerously" in x or x in ("--permission-mode", "--settings") for x in a.extra):
+        sys.exit("extra args may not change permissions or settings")
+    env = session_env(a.name, directory, "claude")
+    command = [os.environ.get("AB_CLAUDE_BIN", "claude"), "--settings", render_hooks(),
+               "--permission-mode", a.mode, *a.extra]
+    error = tmuxctl.new_session(a.name, directory, env, command)
+    if error:
+        sys.exit(error)
+    tmuxctl.set_agent(a.name, "claude")
+    tmuxctl.style_session(a.name, service_state()[0] == "running", CLICK)
+    for _ in range(20):
+        time.sleep(0.5)
+        text = tmuxctl.capture(a.name).lower()
+        if tmuxctl.state(a.name) == "idle":
+            print(f"{a.name}: ready in {a.mode} mode ({directory})")
+            return
+        if "trust" in text and "folder" in text:
+            print(f"{a.name}: Claude is asking whether to trust this folder. Run: agb attach {a.name}")
+            return
+    print(f"{a.name}: started, state {tmuxctl.state(a.name)}. Check it with: agb attach {a.name}")
+
+
+# Run as plain claude, never in tmux: subcommands, one-shot flags, background agents.
+CLAUDE_SUBCOMMANDS = {"agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install",
+                      "kill", "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token",
+                      "stop", "ultrareview", "update", "upgrade"}
+PLAIN_FLAGS = {"-p", "--print", "-v", "--version", "-h", "--help", "--bg", "--background"}
+# Per agent CLI: subcommands and flags that are not an interactive session (run plain), and
+# arguments that turn permissions off (never bridged: the phone must not drive an unguarded agent).
+AGENT_CLI = {
+    "claude": {"subcommands": CLAUDE_SUBCOMMANDS, "plain": PLAIN_FLAGS,
+               "unsafe": ("dangerously", "bypassPermissions"), "settings_flag": "--settings"},
+    "codex": {"subcommands": {"exec", "e", "review", "login", "logout", "mcp", "mcp-server", "plugin",
+                              "app-server", "remote-control", "app", "completion", "update", "doctor",
+                              "sandbox", "debug", "apply", "a", "queue", "archive", "delete",
+                              "migrate-rollouts", "migrate-nfs-db", "unarchive", "cloud", "exec-server",
+                              "features", "help", "agents"},
+              "plain": {"-h", "--help", "-V", "--version"},
+              "unsafe": ("dangerously", "--yolo", "danger-full-access"), "settings_flag": None},
+    "agy": {"subcommands": {"acp", "agent", "agents", "changelog", "help", "install", "mcp", "mic-serve",
+                            "models", "plugin", "plugins", "remote-control", "update"},
+            "plain": {"-p", "--print", "--prompt", "-h", "-help", "--help", "-v", "--version"},
+            "unsafe": ("dangerously",), "settings_flag": None},
+}
+
+
+def wants_plain(args, tty, env, agent_name="claude"):
+    """Why this agent call must not be bridged, or None to bridge it."""
+    spec = AGENT_CLI[agent_name]
+    if env.get("TMUX") or env.get("AGENTBRIDGE_SESSION"):
+        return "already inside tmux"
+    if not tty:
+        return "not an interactive terminal"
+    if args and args[0] in spec["subcommands"]:
+        return "subcommand"
+    if any(a in spec["plain"] or a.startswith("--print=") for a in args):
+        return "one-shot flag"
+    if any(any(u in a for u in spec["unsafe"]) for a in args) or (
+            spec["settings_flag"] and any(a.split("=")[0] == spec["settings_flag"] for a in args)):
+        return "permission bypass or custom settings are never bridged"
+    return None
+
+
+def inside_bridge(directory):
+    """A session in the bridge's own folder could rewrite the bridge (and its block list)
+    from the phone, because the policy lets a project edit its own files. Never bridge it."""
+    d = os.path.realpath(directory)
+    return any(d == root or d.startswith(root + "/") for root in policy.ROOTS)
+
+
+def auto_name(directory, live):
+    base = re.sub(r"[^a-z0-9_-]+", "-", os.path.basename(directory).lower()).strip("-_")[:24] or "claude"
+    if not base[0].isalnum():
+        base = "c" + base
+    name, i = base, 2
+    while name in live:
+        name, i = f"{base}-{i}", i + 1
+    return name
+
+
+def session_env(name, directory, agent_name):
+    """Environment a bridged session (and so its hooks) runs with."""
+    env = {"AGENTBRIDGE_SESSION": name, "AB_PROJECT": directory, "AB_AGENT": agent_name}
+    env.update({key: os.environ[key] for key in PASS_ENV if key in os.environ})
+    return env
+
+
+def cmd_agent(agent_name, args):
+    """Drop-in for `claude` / `codex` / `agy`: same args, same permission mode, but inside a
+    bridged tmux session with the bridge's hooks loaded for this session only."""
+    binary = os.environ.get(f"AB_{agent_name.upper()}_BIN") or shutil.which(agent_name)
+    if not binary:
+        sys.exit(f"{agent_name} not found on PATH")
+    reason = wants_plain(args, sys.stdin.isatty() and sys.stdout.isatty(), os.environ, agent_name)
+    if reason:
+        if reason.startswith("permission"):
+            print(f"agentbridge: not bridged ({reason})", file=sys.stderr)
+        os.execv(binary, [binary, *args])
+    directory = os.getcwd()
+    if inside_bridge(directory):
+        print("agentbridge: not bridged (this is the bridge's own folder)", file=sys.stderr)
+        os.execv(binary, [binary, *args])
+    if agent_name == "agy" and not os.environ.get("AB_AGY_BIN") and not agy_plugin_installed():
+        print("agentbridge: not bridged (run `agb agy-setup` once to bridge agy)", file=sys.stderr)
+        os.execv(binary, [binary, *args])
+    name = auto_name(directory, set(tmuxctl.names()))
+    size = shutil.get_terminal_size((120, 40))
+    error = tmuxctl.new_session(name, directory, session_env(name, directory, agent_name),
+                                [binary, *hook_args(agent_name), *args], size.columns, size.lines)
+    if error:
+        print(f"agentbridge: could not start a session ({error}), starting plain {agent_name}", file=sys.stderr)
+        os.execv(binary, [binary, *args])
+    tmuxctl.set_agent(name, agent_name)
+    tmuxctl.style_session(name, service_state()[0] == "running", CLICK)
+    tmuxctl.attach(name)
+
+
+def cmd_claude(args):
+    cmd_agent("claude", args)
+
+
+def cmd_list(_):
+    for name in tmuxctl.names():
+        print(f"{name}\t{tmuxctl.state(name)}\t{tmuxctl.mode(name)}"
+              f"\t{'private' if tmuxctl.is_private(name) else 'shared'}")
+
+
+def cmd_attach(a):
+    tmuxctl.attach(a.name)
+
+
+def cmd_kill(a):
+    tmuxctl.kill(a.name)
+
+
+def cmd_bridge(_):
+    """Run the bridge in this terminal (the background service runs exactly this)."""
+    from . import bridge
+    bridge.run()
+
+
+def install_service():
+    require_service().install([launcher("agentbridge"), "bridge"], LOG, config.HOME)
+
+
+def cmd_service(a):
+    service = require_service()
+    if a.action == "install":
+        install_service()
+        print(f"Bridge running in the background and at every login. Log: {LOG}")
+    elif a.action == "uninstall":
+        service.uninstall()
+        print("Bridge service removed.")
+    else:
+        state, pid = service.state()
+        print("not installed" if state is None else state + (f", pid {pid}" if pid else ""))
+
+
+def env_value(key):
+    if key == "TELEGRAM_BOT_TOKEN":
+        return config.get_token()
+    return os.environ.get(key) or config.read_config().get(key, "")
+
+
+def paired_chat():
+    if env_value("TELEGRAM_CHAT_ID"):
+        return env_value("TELEGRAM_CHAT_ID")
+    try:
+        row = db().execute("select v from kv where k='tg_chat'").fetchone()
+    except sqlite3.OperationalError:
+        return ""
+    return row[0] if row else ""
+
+
+def telegram(method, **body):
+    """Direct Bot API call from ab (the bridge may be stopped). Returns the result or None."""
+    import urllib.request
+    token = env_value("TELEGRAM_BOT_TOKEN")
+    if not token:
+        return None
+    base = os.environ.get("AB_TG_BASE", "https://api.telegram.org")
+    req = urllib.request.Request(f"{base}/bot{token}/{method}", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.load(r).get("result")
+    except Exception:
+        return None
+
+
+def notify(text):
+    """A status line on the phone: silent and italic, like the bridge's own notes."""
+    import html
+    chat = paired_chat()
+    return bool(chat and telegram("sendMessage", chat_id=chat, text=f"<i>{html.escape(text, quote=False)}</i>",
+                                  parse_mode="HTML", disable_notification=True))
+
+
+def board_off():
+    """The bridge is stopping, so it cannot edit its pinned board: say so on the board."""
+    chat = paired_chat()
+    try:
+        row = db().execute("select v from kv where k='board_msg_id'").fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if chat and row:
+        telegram("editMessageText", chat_id=chat, message_id=int(row[0]), parse_mode="HTML",
+                 text="📋 <b>Sessions</b>\n🔴 <i>Bridge is off: sessions can't be reached from here.</i>")
+
+
+def service_state():
+    from . import drivers
+    return drivers.service.state() if drivers.service else (None, None)
+
+
+def cmd_on(_):
+    state, _pid = service_state()
+    if state == "running":
+        tmuxctl.style_all(True, CLICK)
+        print("Bridge is already on.")
+        return
+    install_service()
+    tmuxctl.style_all(service_state()[0] == "running", CLICK)
+    sent = notify("🟢 Bridge is on. Your sessions are reachable again.")
+    print("Bridge ON: reachable from your phone, Mac kept awake, starts at login."
+          + ("" if sent else " (Could not message the phone.)"))
+
+
+def cmd_off(_):
+    if service_state()[0] is None:
+        tmuxctl.style_all(False, CLICK)
+        print("Bridge is already off.")
+        return
+    board_off()
+    sent = notify("🔴 Bridge turned off at the Mac. Sessions keep running, but this chat can't reach them "
+                  "until it is turned on again.")
+    require_service().stop()  # stays off after a restart; releases keep-awake
+    tmuxctl.style_all(False, CLICK)
+    print("Bridge OFF: phone can't reach sessions, Mac sleeps normally, stays off after restart."
+          + ("" if sent else " (Could not message the phone.)") + "\nTurn it back on with: agb on")
+
+
+def cmd_toggle(_):
+    lock = switch_lock()
+    if not lock:
+        print("A switch is already in progress.")
+        return
+    (cmd_off if bridge_on() else cmd_on)(None)
+
+
+def bridge_on():
+    return service_state()[0] == "running"
+
+
+def set_privacy(name, private):
+    if not tmuxctl.alive(name):
+        sys.exit(f"no session {name}")
+    was = tmuxctl.is_private(name)
+    tmuxctl.set_private(name, private)
+    tmuxctl.style_session(name, bridge_on(), CLICK)
+    if was and not private:
+        notify(f"▸ {name} · 🔓 shared with your phone again.")
+    # Going private sends nothing: the point is that the phone stops hearing about it.
+    print(f"{name}: {'private, hidden from the phone' if private else 'shared with the phone'}")
+
+
+def cmd_private(a):
+    set_privacy(a.name, True)
+
+
+def cmd_share(a):
+    set_privacy(a.name, False)
+
+
+def switch_lock():
+    """One bridge switch at a time, so a double-click cannot start two."""
+    import fcntl
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(RUN_DIR, "toggle.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
+    return lock
+
+
+def cmd_click(a):
+    """A click on the bar: ON / OFF set the bridge (no-op if already so), private flips this
+    session. tmux passes the clicked range and its own session name (ab-<name>)."""
+    name = a.session[len(tmuxctl.PREFIX):] if a.session.startswith(tmuxctl.PREFIX) else a.session
+    if a.range == "private":
+        if tmuxctl.alive(name):
+            set_privacy(name, not tmuxctl.is_private(name))
+        return
+    if a.range not in ("on", "off") or (a.range == "on") == bridge_on():
+        return
+    lock = switch_lock()
+    if lock:
+        (cmd_on if a.range == "on" else cmd_off)(None)
+
+
+def cmd_pin(a):
+    """Set the phone-unlock PIN. Only here at the Mac: the phone can never set or change it."""
+    import getpass
+    path = policy.pin_path(RUN_DIR)
+    if a.clear:
+        if os.path.exists(path):
+            os.remove(path)
+        print("PIN removed: /unlock is off.")
+        return
+    pin = getpass.getpass("New unlock PIN (4-32 characters, no spaces): ")
+    if not (4 <= len(pin) <= 32) or " " in pin:
+        sys.exit("PIN must be 4-32 characters with no spaces.")
+    if getpass.getpass("Again: ") != pin:
+        sys.exit("The two PINs did not match.")
+    policy.set_pin(RUN_DIR, pin)
+    try:  # a new PIN also lifts any lockout from wrong tries
+        conn = db()
+        conn.execute("delete from kv where k in ('pin_fails','pin_disabled','pin_paused_until')")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+    print("PIN set. From the phone: /unlock <session> [minutes], then send the PIN.")
+
+
+VOICE_MODELS = {"small": 400_000_000, "base": 130_000_000}  # name -> minimum plausible size (bytes)
+VOICE_CONF = os.path.join(RUN_DIR, "voice.json")
+
+
+def cmd_voice_setup(a):
+    """Optional add-on: speech-to-text for Telegram voice notes, on this Mac (whisper.cpp).
+    Nothing is installed unless the user runs this."""
+    if a.remove:
+        model = None
+        if os.path.exists(VOICE_CONF):
+            with open(VOICE_CONF) as f:
+                model = json.load(f).get("model")
+            os.remove(VOICE_CONF)
+        if model and os.path.exists(model) and model.startswith(config.MODELS_DIR):
+            os.remove(model)
+        print("Voice notes are off and the speech model is deleted.\n"
+              "whisper-cpp and ffmpeg stay installed (other tools may use them). To remove them too:\n"
+              "  brew uninstall whisper-cpp ffmpeg")
+        return
+    brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
+    missing = [pkg for pkg, binary in (("whisper-cpp", "whisper-cli"), ("ffmpeg", "ffmpeg"))
+               if not shutil.which(binary)]
+    if missing:
+        print(f"Installing {', '.join(missing)} with Homebrew…")
+        if subprocess.run([brew, "install", *missing]).returncode:
+            sys.exit("Homebrew install failed; nothing was turned on.")
+    whisper, ffmpeg = shutil.which("whisper-cli"), shutil.which("ffmpeg")
+    if not (whisper and ffmpeg):
+        sys.exit("whisper-cli or ffmpeg still not found; nothing was turned on.")
+    models = config.MODELS_DIR
+    os.makedirs(models, exist_ok=True)
+    model = os.path.join(models, f"ggml-{a.model}.bin")
+    if not os.path.exists(model) or os.path.getsize(model) < VOICE_MODELS[a.model]:
+        import urllib.request
+        url = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{a.model}.bin"
+        print(f"Downloading the '{a.model}' speech model…")
+        partial = model + ".part"
+        with urllib.request.urlopen(url, timeout=60) as r, open(partial, "wb") as f:
+            total, done = int(r.headers.get("Content-Length") or 0), 0
+            while chunk := r.read(1 << 20):
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    print(f"\r  {done * 100 // total}%  ({done >> 20} / {total >> 20} MB)", end="", flush=True)
+        print()
+        if os.path.getsize(partial) < VOICE_MODELS[a.model]:
+            os.remove(partial)
+            sys.exit("The model download looks incomplete; nothing was turned on.")
+        os.replace(partial, model)
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    with open(VOICE_CONF, "w") as f:
+        json.dump({"whisper": whisper, "ffmpeg": ffmpeg, "model": model}, f)
+    print("Voice notes are ON. Send one to the bot: you'll see what it heard, then tap Send.\n"
+          "Turn off any time: agb voice-setup --remove")
+
+
+def check_token(token):
+    """Ask Telegram who this token belongs to. Returns the bot's username or None."""
+    import urllib.request
+    base = os.environ.get("AB_TG_BASE", "https://api.telegram.org")
+    try:
+        with urllib.request.urlopen(f"{base}/bot{token}/getMe", timeout=10) as r:
+            return json.load(r).get("result", {}).get("username")
+    except Exception:
+        return None
+
+
+def save_token(token):
+    """Validate, store (Keychain when possible), restart the bridge so it uses the new token."""
+    bot = check_token(token)
+    if not bot:
+        return None, None
+    where = config.set_token(token)
+    if service_state()[0] == "running":
+        install_service()
+    return bot, where
+
+
+def cmd_token(a):
+    import getpass
+    if a.clear:
+        config.delete_token()
+        print("Bot token removed from the Keychain and config.")
+        return
+    token = getpass.getpass("Telegram bot token (from @BotFather; not shown while typing): ").strip()
+    bot, where = save_token(token)
+    if not bot:
+        sys.exit("Telegram did not accept that token. Nothing was changed.")
+    print(f"Token for @{bot} saved in the {'macOS Keychain' if where == 'keychain' else 'config file'}."
+          " The bridge uses it from now on.")
+
+
+def cmd_status(_):
+    state, pid = service_state()
+    on = state == "running"
+    print(f"Bridge:    {'ON' if on else 'OFF'}" + (f" (pid {pid}, keeping the Mac awake)" if on else
+          ("" if state is None else f" ({state})")))
+    bot = telegram("getMe") if env_value("TELEGRAM_BOT_TOKEN") else None
+    print(f"Token:     {config.token_location() or 'not set (agentbridge token)'}")
+    print(f"Telegram:  {'@' + bot['username'] if bot else 'bot not reachable or no token'}, "
+          f"{'paired' if paired_chat() else 'NOT paired (agb pair)'}")
+    names = tmuxctl.names()
+    print("Sessions:  " + (", ".join(f"{n} ({tmuxctl.state(n)}{', private' if tmuxctl.is_private(n) else ''})"
+                                     for n in names) or "none"))
+
+
+def cmd_logs(_):
+    os.execvp("tail", ["tail", "-n", "40", "-f", LOG])
+
+
+def db():
+    return sqlite3.connect(config.DB_PATH)
+
+
+def cmd_pair(_):
+    try:
+        row = db().execute("select v from kv where k='tg_chat'").fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row:
+        print("Already paired. Run  agb unpair  first to pair a different chat.")
+        return
+    path = os.path.join(RUN_DIR, "pair_code")
+    if not os.path.exists(path):
+        sys.exit("No code yet. Start the bridge (agb bridge, or agb service install), "
+                 "send any message to your bot, then run agb pair again.")
+    with open(path) as f:
+        print(f"Send this to your Telegram bot:\n\n  /pair {f.read().strip()}\n")
+
+
+def cmd_unpair(_):
+    conn = db()
+    conn.execute("delete from kv where k='tg_chat'")
+    conn.commit()
+    print("Unpaired. Message the bot, then run  agb pair  for a new code."
+          " (TELEGRAM_CHAT_ID in .env, if set, still wins.)")
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] and argv[0] in AGENT_CLI:
+        return cmd_agent(argv[0], argv[1:])  # every arg belongs to the agent, so no argparse
+    extra = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    p = argparse.ArgumentParser(prog="agentbridge", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    new = sub.add_parser("new")
+    new.add_argument("name")
+    new.add_argument("dir")
+    new.add_argument("--mode", choices=["manual", "auto"], default="manual")
+    new.set_defaults(fn=cmd_new)
+    for name, fn in (("list", cmd_list), ("bridge", cmd_bridge), ("logs", cmd_logs),
+                     ("on", cmd_on), ("off", cmd_off), ("toggle", cmd_toggle), ("status", cmd_status),
+                     ("pair", cmd_pair), ("unpair", cmd_unpair)):
+        sub.add_parser(name).set_defaults(fn=fn)
+    for name, fn in (("attach", cmd_attach), ("kill", cmd_kill), ("private", cmd_private),
+                     ("share", cmd_share)):
+        s = sub.add_parser(name)
+        s.add_argument("name")
+        s.set_defaults(fn=fn)
+    click = sub.add_parser("click")  # what tmux runs when a switch in the bar is clicked
+    click.add_argument("range", nargs="?", default="")
+    click.add_argument("session", nargs="?", default="")
+    click.set_defaults(fn=cmd_click)
+    voice = sub.add_parser("voice-setup")  # optional: speech-to-text for voice notes (or --remove)
+    voice.add_argument("--remove", action="store_true")
+    voice.add_argument("--model", choices=sorted(VOICE_MODELS), default="small")
+    voice.set_defaults(fn=cmd_voice_setup)
+    mig = sub.add_parser("migrate")  # move a pre-package install (one folder) to ~/.agentbridge
+    mig.add_argument("--from", dest="old", required=True)
+    mig.set_defaults(fn=lambda a: sys.exit(__import__("agentbridge.migrate", fromlist=["run"]).run(
+        sys.modules[__name__], a.old)))
+    sub.add_parser("setup").set_defaults(fn=lambda _: sys.exit(setup_wizard.run(sys.modules[__name__])))
+    tok = sub.add_parser("token")  # set (or --clear) the Telegram bot token
+    tok.add_argument("--clear", action="store_true")
+    tok.set_defaults(fn=cmd_token)
+    pin = sub.add_parser("pin")  # set the PIN for /unlock from the phone (or --clear)
+    pin.add_argument("--clear", action="store_true")
+    pin.set_defaults(fn=cmd_pin)
+    agy = sub.add_parser("agy-setup")  # install (or --remove) the agentbridge agy plugin
+    agy.add_argument("--remove", action="store_true")
+    agy.set_defaults(fn=cmd_agy_setup)
+    svc = sub.add_parser("service")
+    svc.add_argument("action", choices=["install", "uninstall", "status"])
+    svc.set_defaults(fn=cmd_service)
+    a = p.parse_args(argv)
+    a.extra = extra
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

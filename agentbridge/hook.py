@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""AgentBridge Claude Code hook.
+
+Does nothing unless AGENTBRIDGE_SESSION is set. Anything that goes wrong here
+exits 0 with no output, which leaves the normal terminal prompt in place. The one
+exception is the PreToolUse block list, which fails closed.
+"""
+import json
+import os
+import sys
+
+APPROVAL_WAIT = 700  # keep below the hooks.json timeout
+AGENT = os.environ.get("AB_AGENT", "claude")
+# agy (Antigravity CLI) speaks its own hook dialect. Translate it to Claude's, so the bridge
+# and the block list see one format. codex already uses Claude's format.
+AGY_TOOLS = {"run_command": "Bash", "write_file": "Write", "create_file": "Write", "edit_file": "Edit",
+             "multi_edit_file": "Edit", "delete_file": "Write", "view_file": "Read", "read_file": "Read"}
+AGY_PATH_KEYS = ("Path", "AbsolutePath", "TargetFile", "FilePath")
+# agy PreToolUse: "{}" means DENY, {"decision":"ask"} can add prompts agy would not show, and
+# printing NOTHING matches agy with no hook at all (verified on 1.5.17). So: no opinion = no output.
+
+
+def agy_last_reply(transcript):
+    """agy's Stop carries no text: the reply is the last MODEL PLANNER_RESPONSE in the transcript."""
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except (OSError, TypeError):
+        return ""
+    for line in reversed(lines):
+        try:
+            step = json.loads(line)
+        except ValueError:
+            continue
+        if step.get("source") == "MODEL" and step.get("type") == "PLANNER_RESPONSE" and step.get("content"):
+            return step["content"]
+    return ""
+
+
+def from_agy(p):
+    event = p.get("hookEventName", "")
+    call = p.get("toolCall") or {}
+    name, args = call.get("name", ""), call.get("args") or {}
+    tool = AGY_TOOLS.get(name, name)
+    tool_input = dict(args)
+    if tool == "Bash":
+        tool_input = {"command": args.get("CommandLine", "")}
+    else:
+        path = next((args[k] for k in AGY_PATH_KEYS if args.get(k)), None)
+        if path:
+            tool_input["file_path"] = path
+    out = {"hook_event_name": event, "tool_name": tool, "tool_input": tool_input, "cwd": p.get("cwd"),
+           "last_user_input": p.get("lastUserInput") or ""}
+    if event == "Stop":
+        reason = p.get("terminationReason", "")
+        if reason == "ERROR" or p.get("error"):
+            out.update(hook_event_name="StopFailure", error=p.get("error") or reason)
+        elif reason == "USER_CANCELED":
+            out["hook_event_name"] = "Canceled"
+        out["last_assistant_message"] = agy_last_reply(p.get("transcriptPath"))
+    return out
+
+
+def run_dir():
+    from agentbridge import config
+    return config.RUN_DIR
+
+
+def post(body, timeout):
+    import urllib.request
+    with open(os.path.join(run_dir(), "hook_token")) as f:
+        token = f.read().strip()
+    port = os.environ.get("AB_HOOK_PORT", "8788")
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/hook",
+                                 data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "X-AB-Hook": token})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def deny_tool(reason):
+    if AGENT == "agy":
+        print(json.dumps({"decision": "deny", "reason": reason}))
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": reason}}))
+
+
+def pre_tool(session, payload):
+    try:
+        from agentbridge import policy
+        # Typed at the Mac: the person is right there, so the agent behaves exactly as without
+        # the bridge. Started from the phone (or unknown): the remote block list applies.
+        if not policy.turn_is_remote(run_dir(), session, payload.get("last_user_input")):
+            return
+        reason = policy.check(payload.get("tool_name", ""), payload.get("tool_input") or {},
+                              os.environ.get("AB_PROJECT") or payload.get("cwd") or os.getcwd(),
+                              payload.get("scratchpad_dir", ""))
+    except Exception:
+        reason = "policy check failed"
+    if not reason:
+        return
+    try:
+        if reason not in policy.NEVER_UNLOCKED and policy.unlocked_until(run_dir(), session):
+            # Unlocked with the PIN from the phone: let it run, and tell the phone it did.
+            post({"session": session, "event": "Unlocked", "payload": {
+                "reason": reason, "tool_name": payload.get("tool_name"),
+                "tool_input": payload.get("tool_input")}}, 2)
+            return
+    except Exception:
+        pass
+    deny_tool(f"Blocked by AgentBridge remote policy: {reason}. Do not retry or work around "
+              "this. Tell the user it needs to be done at the Mac.")
+    try:
+        post({"session": session, "event": "Blocked", "payload": {
+            "reason": reason, "tool_name": payload.get("tool_name"),
+            "tool_input": payload.get("tool_input")}}, 2)
+    except Exception:
+        pass
+
+
+def permission(session, payload):
+    answer = post({"session": session, "event": "PermissionRequest", "payload": payload},
+                  APPROVAL_WAIT)
+    decision = answer.get("decision")
+    if decision == "allow" and answer.get("updated_input"):
+        # Claude's question answered from the phone: the answers ride in the tool input.
+        result = {"behavior": "allow", "updatedInput": answer["updated_input"]}
+    elif decision == "allow":
+        result = {"behavior": "allow"}
+    elif decision == "deny":
+        result = {"behavior": "deny", "message": answer.get("message", "Denied from WhatsApp.")}
+    else:
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                             "decision": result}}))
+
+
+def main():
+    session = os.environ.get("AGENTBRIDGE_SESSION")
+    if not session:
+        return
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return
+    if AGENT == "agy":
+        payload = from_agy(payload)
+        if payload["hook_event_name"] != "PreToolUse":
+            print("{}")  # agy expects a JSON object back from every hook
+    event = payload.get("hook_event_name", "")
+    if event == "PreToolUse":
+        pre_tool(session, payload)
+        return
+    if event == "UserPromptSubmit":
+        try:
+            from agentbridge import policy
+            policy.note_prompt(run_dir(), session)
+        except Exception:
+            pass  # no record = treated as a phone turn: stricter, never looser
+    try:
+        if event == "PermissionRequest":
+            permission(session, payload)
+        else:
+            post({"session": session, "event": event, "payload": payload}, 2)
+    except Exception:
+        pass
+
+
+def entry():
+    """Console script `agentbridge-hook`. Always exits 0: anything else would disturb the agent."""
+    try:
+        main()
+    finally:
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    entry()

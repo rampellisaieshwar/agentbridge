@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Telegram transport test: real bridge process, fake Telegram Bot API, no Claude needed.
+Run: .venv/bin/python tests/test_telegram.py"""
+import http.server, json, os, re, shutil, subprocess, sys, threading, time
+import httpx
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("AGENTBRIDGE_HOME", __import__("tempfile").mkdtemp(prefix="ab-home-"))  # never the real ~/.agentbridge
+sys.path.insert(0, ROOT)
+T = ROOT + "/.ab-test/tg"; RUN = T + "/run"
+HOOK, API = 18798, 18799
+TOKEN, ME, STRANGER = "123:fake-token-value", 111, 222
+ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")},
+       "AB_TRANSPORT": "telegram", "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "",
+       "AB_TG_BASE": f"http://127.0.0.1:{API}", "AB_TG_POLL": "1", "AB_TG_ERROR_WAIT": "1", "AB_TG_AUTH_WAIT": "2", "AB_HOOK_PORT": str(HOOK),
+       "AB_RUN_DIR": RUN, "AB_DB": T + "/tg.db", "AB_APPROVAL_TTL": "30",
+       "TMUX_TMPDIR": T}  # private tmux server: real sessions cannot leak into the test
+PY = ROOT + "/.venv/bin/python"
+
+LOCK = threading.Lock()
+UPDATES, CALLS, FAIL_NEXT, RESULTS = [], [], [], []
+EDITED = {}
+DOWN, BADAUTH = [False], [False]
+FILES = {}
+seq = [100]
+
+
+class Api(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        if self.headers.get("content-type", "").startswith("multipart/"):
+            body = {"multipart": raw.decode("utf-8", "replace")}
+        else:
+            body = json.loads(raw or b"{}")
+        token, method = re.match(r"/bot([^/]+)/(\w+)", self.path).groups()
+        if token != TOKEN:
+            return self.reply(401, {"ok": False, "error_code": 401})
+        if DOWN[0]:  # Telegram unreachable / failing
+            return self.reply(502, {"ok": False, "error_code": 502, "description": "Bad Gateway"})
+        if BADAUTH[0]:  # token revoked
+            return self.reply(401, {"ok": False, "error_code": 401, "description": "Unauthorized"})
+        if method == "getUpdates":
+            t0 = time.time()
+            while time.time() - t0 < 1:
+                with LOCK:
+                    ready = [u for u in UPDATES if u["update_id"] >= body.get("offset", 0)]
+                if ready:
+                    return self.reply(200, {"ok": True, "result": ready})
+                time.sleep(0.05)
+            return self.reply(200, {"ok": True, "result": []})
+        if method == "getFile":
+            return self.reply(200, {"ok": True, "result": {"file_path": f"photos/{body.get('file_id')}.jpg"}})
+        if method == "sendMessage" and body.get("parse_mode") and "FORCE400" in body.get("text", ""):
+            return self.reply(400, {"ok": False, "error_code": 400, "description": "can't parse entities"})
+        if method == "sendMessage" and FAIL_NEXT:
+            code = FAIL_NEXT.pop(0)
+            return self.reply(code, {"ok": False, "error_code": code, "parameters": {"retry_after": 1}})
+        with LOCK:
+            if method == "editMessageText" and EDITED.get(body.get("message_id")) == body.get("text"):
+                return self.reply(400, {"ok": False, "error_code": 400,
+                                        "description": "Bad Request: message is not modified"})
+            CALLS.append((method, body))
+            if method == "editMessageText":
+                EDITED[body.get("message_id")] = body.get("text")
+        self.reply(200, {"ok": True, "result": {"message_id": len(CALLS)}})
+
+    def do_GET(self):  # file downloads: /file/bot<token>/<file_path>
+        m = re.match(r"/file/bot([^/]+)/(.+)", self.path)
+        if not m or m[1] != TOKEN:
+            return self.reply(404, {"ok": False})
+        data = FILES.get(m[2], b"")
+        self.send_response(200); self.end_headers(); self.wfile.write(data)
+
+    def reply(self, code, data):
+        self.send_response(code); self.end_headers(); self.wfile.write(json.dumps(data).encode())
+
+    def log_message(self, *a): pass
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, bool(ok)))
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  -> {str(detail)[:300]}"), flush=True)
+
+
+def push(update):
+    seq[0] += 1
+    with LOCK:
+        UPDATES.append({"update_id": seq[0], **update})
+
+
+def msg(text=None, chat=ME, kind="private", age=0, **extra):
+    m = {"message_id": seq[0], "date": int(time.time() - age), "chat": {"id": chat, "type": kind},
+         "from": {"id": chat}, **extra}
+    if text is not None:
+        m["text"] = text
+    push({"message": m})
+
+
+def tap(data, who=ME, message_id=1, text="approval"):
+    push({"callback_query": {"id": f"cb{seq[0]}", "from": {"id": who}, "data": data,
+                             "message": {"message_id": message_id, "text": text, "chat": {"id": who}}}})
+
+
+def sent(method="sendMessage"):
+    with LOCK:
+        return [b for m, b in CALLS if m == method]
+
+
+def expect(pattern, method="sendMessage", start=0, secs=8):
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        for b in sent(method)[start:]:
+            if re.search(pattern, json.dumps(b, ensure_ascii=False), re.S):
+                return b
+        time.sleep(0.1)
+    return None
+
+
+def say_and_expect(text, pattern, **kw):
+    n = len(sent()); msg(text, **kw); return expect(pattern, start=n)
+
+
+def bridge():
+    p = subprocess.Popen([PY, "-m", "agentbridge.bridge"], env=ENV, cwd=ROOT,
+                         stdout=open(T + "/bridge.log", "a"), stderr=subprocess.STDOUT)
+    for _ in range(50):
+        try:
+            httpx.post(f"http://127.0.0.1:{HOOK}/hook", json={}, timeout=1); return p
+        except httpx.HTTPError:
+            time.sleep(0.2)
+    raise SystemExit("bridge did not start")
+
+
+def permission(result, cmd, session="x"):
+    token = open(RUN + "/hook_token").read().strip()
+    r = httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeout=60, json={
+        "session": session, "event": "PermissionRequest",
+        "payload": {"tool_name": "Bash", "tool_input": {"command": cmd}}})
+    result.append(r.json())
+
+
+shutil.rmtree(T, ignore_errors=True); os.makedirs(T)
+threading.Thread(target=http.server.ThreadingHTTPServer(("127.0.0.1", API), Api).serve_forever,
+                 daemon=True).start()
+P = bridge()
+
+print("--- pairing")
+check("pair code written for the Mac", expect("help", "setMyCommands") is not None and os.path.exists(RUN + "/pair_code"))
+check("/start when unpaired gives a hint", say_and_expect("/start", "not paired"))
+n = len(sent()); msg("/pair 000000", kind="group"); time.sleep(1.5)
+check("group chat cannot pair", len(sent()) == n, sent()[n:])
+check("wrong code refused", say_and_expect("/pair 000001", "Wrong code"))
+code = open(RUN + "/pair_code").read().strip()
+check("right code pairs", say_and_expect(f"/pair {code}", "Paired"))
+check("pair code file removed", not os.path.exists(RUN + "/pair_code"))
+check("paired reply goes to my chat", (expect("Paired") or {}).get("chat_id") in (ME, str(ME)))
+
+print("--- commands")
+n = len(sent()); msg("/help", chat=STRANGER); time.sleep(1.5)
+check("other chat ignored after pairing", len(sent()) == n, sent()[n:])
+check("/help", say_and_expect("/help", "/list"))
+check("/list@BotName handled", say_and_expect("/list@MyBot", "No sessions"))
+check("stale message refused", say_and_expect("/help", "Ignored 1 message older than 5", age=900))
+n = len(sent())
+for _ in range(4):
+    msg("/help", age=900)
+time.sleep(2.5)
+stale = [b["text"] for b in sent()[n:]]
+check("backlog of stale messages: one summary, not one each",
+      len(stale) == 1 and "Ignored 4 messages" in stale[0], stale)
+check("unsupported message type refused", say_and_expect(None, "not supported yet", sticker={"file_id": "s"}))
+check("text with no session", say_and_expect("hello", "No active session"))
+
+print("--- approvals by button")
+res = []; th = threading.Thread(target=permission, args=(res, "touch a")); th.start()
+m = expect(r"y:([0-9a-f]{4})")
+a = re.search(r"y:([0-9a-f]{4})", json.dumps(m or {}))
+check("approval has Allow/Deny buttons", a and "touch a" in m["text"], m)
+if a:
+    k = len(sent("answerCallbackQuery")); tap("y:" + a[1], who=STRANGER); time.sleep(1.5)
+    check("stranger's tap refused", expect("Not allowed", "answerCallbackQuery", k) and th.is_alive())
+    tap("y:" + a[1]); th.join(10)
+    check("Allow tap allows", res == [{"decision": "allow"}], res)
+    check("message edited, buttons removed", expect(r"Allowed", "editMessageText"))
+    k = len(sent("answerCallbackQuery")); tap("y:" + a[1])
+    check("second tap refused", expect("already allowed", "answerCallbackQuery", k))
+res = []; n = len(sent()); th = threading.Thread(target=permission, args=(res, "touch b")); th.start()
+m = expect(r"n:([0-9a-f]{4})", start=n); a = re.search(r"n:([0-9a-f]{4})", json.dumps(m or {}))
+if a:
+    tap("n:" + a[1]); th.join(10)
+check("Deny tap denies", res == [{"decision": "deny"}], res)
+res = []; n = len(sent()); th = threading.Thread(target=permission, args=(res, "touch c")); th.start()
+m = expect(r"y ([0-9a-f]{4})", start=n); a = re.search(r"y ([0-9a-f]{4})", json.dumps(m or {}))
+if a:
+    msg("y " + a[1]); th.join(10)
+check("typed 'y id' still works", res == [{"decision": "allow"}], res)
+
+print("--- Claude's questions")
+def ask_hook(result, questions, session="x"):
+    token = open(RUN + "/hook_token").read().strip()
+    r = httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeout=60, json={
+        "session": session, "event": "PermissionRequest",
+        "payload": {"tool_name": "AskUserQuestion", "tool_input": {"questions": questions}}})
+    result.append(r.json())
+def quiz_id(m): return re.search(r"q:([0-9a-f]{4}):", json.dumps(m or {}))[1]
+COLOR = {"question": "Which color?", "header": "Color", "multiSelect": False,
+         "options": [{"label": "Red", "description": "warm"}, {"label": "Blue", "description": "cool"}]}
+FRUIT = {"question": "Which fruits?", "header": "Fruit", "multiSelect": True,
+         "options": [{"label": "Apple"}, {"label": "Mango"}, {"label": "Kiwi"}]}
+
+res = []; n = len(sent()); th = threading.Thread(target=ask_hook, args=(res, [COLOR])); th.start()
+m = expect("Which color", start=n)
+check("question arrives with one button per option + type my own",
+      m and "Red" in json.dumps(m["reply_markup"]) and "Type my own" in json.dumps(m["reply_markup"])
+      and "Question" in m["text"] and "warm" in m["text"], m)
+qid = quiz_id(m); tap(f"q:{qid}:0:1", text=m["text"]); th.join(10)
+check("tap an option -> Claude gets that answer",
+      res and res[0].get("decision") == "allow" and res[0]["updated_input"]["answers"] == {"Which color?": "Blue"}
+      and res[0]["updated_input"]["questions"] == [COLOR], res)
+check("question message edited, buttons gone", expect(r"→ Blue", "editMessageText"))
+k = len(sent("answerCallbackQuery")); tap(f"q:{qid}:0:0")
+check("tapping an answered question refused", expect("no longer waiting", "answerCallbackQuery", k))
+
+res = []; n = len(sent()); th = threading.Thread(target=ask_hook, args=(res, [COLOR, FRUIT])); th.start()
+m = expect("Which color", start=n); qid = quiz_id(m)
+check("two questions numbered 1/2", m and "Question 1/2" in m["text"], m)
+tap(f"q:{qid}:0:t"); check("type my own asks for text", expect("Type your answer to: Which color", start=n))
+msg("Purple, actually")
+m2 = expect("Which fruits", start=n)
+check("typed answer accepted, question 2/2 follows", m2 and "Question 2/2" in m2["text"]
+      and "one or more" in m2["text"] and "Submit" in json.dumps(m2["reply_markup"]), m2)
+k = len(sent("answerCallbackQuery")); tap(f"q:{qid}:1:s")
+check("submit with nothing picked refused", expect("at least one", "answerCallbackQuery", k) and th.is_alive())
+k = len(sent("editMessageReplyMarkup")); tap(f"q:{qid}:1:0"); tap(f"q:{qid}:1:2"); time.sleep(1.5)
+kb = sent("editMessageReplyMarkup")[k:]
+check("multi-select ticks shown", kb and "☑ Kiwi" in json.dumps(kb[-1], ensure_ascii=False)
+      and "☑ Apple" in json.dumps(kb[-1], ensure_ascii=False), kb[-1:] if kb else kb)
+tap(f"q:{qid}:1:s"); th.join(10)
+check("all answers reach Claude together",
+      res and res[0].get("updated_input", {}).get("answers") == {"Which color?": "Purple, actually",
+                                                                 "Which fruits?": "Apple, Kiwi"}, res)
+
+res = []; n = len(sent()); th = threading.Thread(target=ask_hook, args=(res, [COLOR])); th.start()
+m = expect("Which color", start=n); qid = quiz_id(m)
+check("typed 'y id' does not answer a question", say_and_expect(f"y {qid}", "answer it with its buttons") and th.is_alive())
+token = open(RUN + "/hook_token").read().strip()
+httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeout=10, json={
+    "session": "x", "event": "PostToolUse", "payload": {"tool_name": "AskUserQuestion",
+    "tool_input": {"questions": [COLOR], "answers": {"Which color?": "Red"}}}})
+th.join(10)
+check("answered at the Mac first -> phone told, no decision from phone",
+      res == [{"decision": None}] and expect("Question .* was answered at the Mac", start=n), res)
+
+print("--- delivery failures")
+FAIL_NEXT.append(429)
+check("429 retried after retry_after", say_and_expect("/help", "/list"))
+FAIL_NEXT.append(400); n = len(sent()); msg("/help"); time.sleep(1.5)
+check("400 dropped, queue not blocked", say_and_expect("/list", "No sessions"))
+
+print("--- long replies")
+def stop(text):
+    token = open(RUN + "/hook_token").read().strip()
+    httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeout=10,
+               json={"session": "x", "event": "Stop", "payload": {"last_assistant_message": text}})
+n = len(sent()); stop("**Fixed** the bug in `app.py`.")
+m = expect(r"Done:", start=n)
+check("short reply: one message, formatted", m and m.get("parse_mode") == "HTML" and "<b>Fixed</b>" in m["text"], m)
+long = "START-MARK\n\n" + "\n\n".join(f"Point {i}: " + "detail " * 100 for i in range(1, 13)) + "\n\nEND-MARK"
+n = len(sent()); stop(long); time.sleep(3)
+parts = [b["text"] for b in sent()[n:] if "▸ x</b>  Done" in b["text"]]
+check("long reply split into numbered parts", len(parts) >= 2 and "(1/" in parts[0], [p[:40] for p in parts])
+check("nothing cut: start and end both arrive", "START-MARK" in parts[0] and "END-MARK" in parts[-1])
+check("every part fits Telegram", all(len(p) <= 4096 for p in parts))
+check("every part has the bold ▸ x header", all(p.startswith("<b>▸ x</b>  Done") for p in parts))
+k = len(sent("sendDocument")); stop("\n\n".join("para " * 200 for _ in range(40))); time.sleep(3)
+check("huge reply sent as a file", len(sent("sendDocument")) > k and "x-reply-" in sent("sendDocument")[-1]["multipart"])
+n = len(sent()); stop("FORCE400 **x**")
+m = expect("FORCE400", start=n)
+check("formatting refused -> plain text resend", m and "parse_mode" not in m, m)
+n = len(sent()); stop("Open in /Users/someone/Downloads/Cap/AgentBridge/bridge.py now")
+check("long path not redacted", expect(r"Downloads/Cap/AgentBridge/bridge\.py", start=n))
+
+print("--- reply routing")
+subprocess.run(["tmux", "kill-session", "-t", "=ab-tgfake"], capture_output=True, env=ENV)
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-tgfake", "sleep", "600"], env=ENV)
+time.sleep(0.5)
+check("reply routes to the named session",
+      say_and_expect("hello", r"▸ tgfake</b>  Claude is not running", reply_to_message={"text": "[tgfake] Done:\nok"}))
+check("reply to a gone session refused",
+      say_and_expect("hello", r"▸ nosuch</b>  Session is gone", reply_to_message={"text": "[nosuch] Done:\nok"}))
+check("reply sets the active session", say_and_expect("/status", r"▸ tgfake</b>  shell"))
+m = say_and_expect("/status", r"▸ tgfake</b>  shell"); say_and_expect("/use nosuch", "No session")
+mid = len([c for c in CALLS if c[0] == "sendMessage"]) and next(i + 1 for i, c in enumerate(CALLS) if c[1] is m)
+check("reply routed by message id, whatever its text says",
+      say_and_expect("hello", r"▸ tgfake</b>  Claude is not running",
+                     reply_to_message={"message_id": mid, "text": "anything at all"}))
+
+print("--- nicer messages")
+m = say_and_expect("/use tgfake", "Active session")
+check("status events are silent italic notes", m and m.get("disable_notification") and m["text"].startswith("<i>"), m)
+b = expect("Sessions", secs=15)
+check("board posted silently and pinned", b and b.get("disable_notification") and expect("message_id", "pinChatMessage", secs=5), b)
+check("board lists the session", expect(r"▸ <b>tgfake</b> · shell", secs=15) or
+      expect(r"▸ <b>tgfake</b> · shell", "editMessageText", secs=15))
+n_pins = len(sent("pinChatMessage")); subprocess.run(["tmux", "new-session", "-d", "-s", "ab-bd", "sleep", "600"], env=ENV)
+check("board edited in place when sessions change", expect(r"<b>bd</b>", "editMessageText", secs=15))
+time.sleep(12)
+check("unchanged board: no new pin", len(sent("pinChatMessage")) == n_pins)
+subprocess.run(["tmux", "kill-session", "-t", "=ab-bd"], env=ENV, capture_output=True)
+
+print("--- private sessions")
+def private(on):
+    subprocess.run(["tmux", "set-option", "-t", "=ab-tgfake:", "@ab_private", "1" if on else "0"], env=ENV)
+def hook_as(session, event, payload):
+    token = open(RUN + "/hook_token").read().strip()
+    return httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeout=10,
+                      json={"session": session, "event": event, "payload": payload}).json()
+res = []; n = len(sent())
+th = threading.Thread(target=permission, args=(res, "touch p", "tgfake")); th.start()
+expect("touch p", start=n); private(True); th.join(10)
+check("pending approval closed when session made private",
+      res == [{"decision": None}] and expect("made private", start=n), res)
+n = len(sent())
+check("private session hidden from /list", say_and_expect("/list", "No sessions"))
+check("reply into a private session refused",
+      say_and_expect("hello", r"▸ tgfake</b>  Session is gone", reply_to_message={"text": "[tgfake] Done:\nok"}))
+check("/use of a private session refused", say_and_expect("/use tgfake", "No session tgfake"))
+check("/status does not reach a private active session", say_and_expect("/status", "No active session"))
+n = len(sent())
+hook_as("tgfake", "Stop", {"last_assistant_message": "SECRET-PRIVATE-REPLY"})
+t0 = time.time(); r = hook_as("tgfake", "PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "ls"}})
+check("private approval: no decision, answered instantly at the terminal", r == {} and time.time() - t0 < 2, r)
+time.sleep(1.5)
+check("private session sends nothing to the phone", not any("SECRET-PRIVATE" in json.dumps(b) or "Allow" in
+      json.dumps(b) for b in sent()[n:]), sent()[n:])
+private(False)
+check("shared again: back in /list", say_and_expect("/list", "tgfake"))
+subprocess.run(["tmux", "kill-session", "-t", "=ab-tgfake"], capture_output=True, env=ENV)
+
+print("--- watch mode")
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-wm", "sleep", "600"], env=ENV)
+os.makedirs(RUN + "/turns", exist_ok=True)
+def turn(origin): open(RUN + "/turns/wm", "w").write(origin)
+def stop_wm(text):
+    token = open(RUN + "/hook_token").read().strip()
+    httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeout=10,
+               json={"session": "wm", "event": "Stop", "payload": {"last_assistant_message": text}})
+def arrives(marker, secs=2.5):
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        if any(marker in b.get("text", "") for b in sent()): return True
+        time.sleep(0.2)
+    return False
+turn("local")
+stop_wm("QUIET-1"); check("quiet by default: a Mac-started reply is not sent", not arrives("QUIET-1"))
+check("/watching says quiet", say_and_expect("/watching", "Watching nothing"))
+check("/watch wm", say_and_expect("/watch wm", "Watching wm"))
+stop_wm("LOUD-1"); check("watched session: reply sent", arrives("LOUD-1", 5))
+m = say_and_expect("/list", "x:wm")
+check("/list marks watched + offers Unwatch", m and re.search(r"wm: .*👁", m["text"]), m)
+check("/unwatch wm", say_and_expect("/unwatch wm", "Stopped watching wm"))
+stop_wm("QUIET-2"); check("unwatched again: not sent", not arrives("QUIET-2"))
+turn("remote")
+stop_wm("PHONE-1"); check("reply to a phone-started turn always sent", arrives("PHONE-1", 5))
+turn("local")
+res = []; n = len(sent()); th = threading.Thread(target=permission, args=(res, "touch wm", "wm")); th.start()
+m = expect("touch wm", start=n)
+check("approvals always sent, even unwatched", m and "Allow" in m["text"])
+if m: tap("n:" + re.search(r"n:([0-9a-f]{4})", json.dumps(m))[1]); th.join(10)
+check("/watch all", say_and_expect("/watch all", "Watching all"))
+stop_wm("ALL-1"); check("watch all: every reply sent", arrives("ALL-1", 5))
+check("/unwatch one while watching all keeps the others", say_and_expect("/unwatch wm", "Stopped watching wm")
+      and "watch_all" and say_and_expect("/watching", "Watching nothing|Watching: "))
+check("/unwatch all", say_and_expect("/unwatch all", "Quiet"))
+stop_wm("QUIET-3"); check("after /unwatch all: quiet", not arrives("QUIET-3"))
+k = len(sent("answerCallbackQuery")); tap("w:wm")
+check("Watch button works", expect("Watching wm", start=len(sent()) - 3, secs=5))
+say_and_expect("/unwatch all", "Quiet")
+check("/watch of an unknown session refused", say_and_expect("/watch nosuch", "No session nosuch"))
+subprocess.run(["tmux", "kill-session", "-t", "=ab-wm"], env=ENV, capture_output=True)
+
+print("--- emergency unlock (PIN)")
+from agentbridge import policy as POL
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-ul", "sleep", "600"], env=ENV)
+os.makedirs(RUN + "/turns", exist_ok=True); open(RUN + "/turns/ul", "w").write("remote")  # phone turns
+def hook_ul(cmd_input, tool="Bash"):
+    env = {**ENV, "AGENTBRIDGE_SESSION": "ul", "AB_AGENT": "claude", "AB_PROJECT": "/Users/x/proj"}
+    return subprocess.run([ROOT + "/.venv/bin/agentbridge-hook"], capture_output=True, text=True, env=env,
+                          input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": cmd_input}),
+                          timeout=20).stdout
+check("no PIN set -> /unlock refused", say_and_expect("/unlock ul", "No PIN is set"))
+POL.set_pin(RUN, "4321")
+check("phone turn, locked: rm -rf blocked", "deny" in hook_ul({"command": "rm -rf build"}))
+check("/unlock asks for the PIN", say_and_expect("/unlock ul 5", "Send your PIN to unlock ul for 5 min"))
+n = len(sent()); k = len(sent("deleteMessage")); msg("4321")
+check("right PIN -> unlocked", expect("ul unlocked for 5 min", start=n))
+check("PIN message deleted from the chat", len(sent("deleteMessage")) > k)
+check("PIN never forwarded to the session", not any("4321" in b.get("text", "") for b in sent()[n:]))
+n = len(sent()); out = hook_ul({"command": "rm -rf build"})
+check("unlocked: rm -rf allowed", "deny" not in out, out)
+check("unlocked: phone told what ran", expect(r"Ran under unlock .*rm -rf build", start=n))
+check("unlocked: editing the bridge still blocked",
+      "deny" in hook_ul({"file_path": ROOT + "/agentbridge/policy.py"}, "Edit"))
+check("unlocked: permission bypass still blocked", "deny" in hook_ul({"command": "claude --dangerously-skip-permissions"}))
+check("/lock ul", say_and_expect("/lock ul", "Locked ul"))
+check("after /lock: rm -rf blocked again", "deny" in hook_ul({"command": "rm -rf build"}))
+say_and_expect("/unlock ul 1", "Send your PIN"); n = len(sent()); msg("4321"); expect("unlocked", start=n)
+json.dump({"until": time.time() + 2}, open(POL.unlock_path(RUN, "ul"), "w"))
+check("unlock runs out -> phone told it locked again", expect("ul · 🔒 Locked again", start=n, secs=10))
+check("expired unlock no longer allows rm -rf", "deny" in hook_ul({"command": "rm -rf build"}))
+n = len(sent()); k = len(sent("deleteMessage")); msg("4321")
+check("PIN sent by mistake: deleted, not forwarded", expect("was your PIN, so it was deleted", start=n)
+      and len(sent("deleteMessage")) > k)
+for i in range(3):
+    say_and_expect("/unlock ul", "Send your PIN"); n = len(sent()); msg("0000"); expect("Wrong PIN", start=n)
+check("3 wrong PINs -> unlock paused", say_and_expect("/unlock ul", "paused"))
+check("still locked after wrong PINs", "deny" in hook_ul({"command": "rm -rf build"}))
+subprocess.run(["tmux", "kill-session", "-t", "=ab-ul"], env=ENV, capture_output=True)
+
+print("--- photos and files from the phone")
+import shutil as _sh
+BIN = T + "/bin"; os.makedirs(BIN, exist_ok=True)
+_sh.copy("/bin/cat", BIN + "/claude")
+subprocess.run(["codesign", "--force", "-s", "-", BIN + "/claude"], capture_output=True)
+CKEYS = T + "/claude-keys.txt"
+IDLE = "─" * 50 + "\n❯ \n" + "─" * 50 + "\n  ⏸ manual mode on · ? for shortcuts\n"
+def claude_pane(screen=IDLE):
+    """Looks like an idle Claude (process 'claude', input box) and records what the bridge types."""
+    open(T + "/claude-screen.txt", "w").write(screen)
+    if os.path.exists(CKEYS): os.remove(CKEYS)
+    cmd = f"clear; cat {T}/claude-screen.txt; stty raw -echo; exec {BIN}/claude > {CKEYS}"
+    subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
+    subprocess.run(["tmux", "new-session", "-d", "-s", "ab-img", "-x", "120", "-y", "20", cmd], env=ENV)
+    time.sleep(0.6)
+def enters(k): return k.count("\r") + k.count("\n")  # the raw pane may record Enter as either
+def typed(secs=8):
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        if os.path.exists(CKEYS) and enters(open(CKEYS, errors="replace").read()):
+            return open(CKEYS, errors="replace").read()
+        time.sleep(0.2)
+    return open(CKEYS, errors="replace").read() if os.path.exists(CKEYS) else ""
+def sent_files(keys):
+    """Contents of every inbox file whose path the bridge typed."""
+    return [open(p, "rb").read().decode() for p in re.findall(r"(/\S+/inbox/img/[^\s)]+)", keys) if os.path.exists(p)]
+def photo(fid, caption=None, group=None, size=1000):
+    FILES[f"photos/{fid}.jpg"] = b"JPEGDATA-" + fid.encode()
+    extra = {"photo": [{"file_id": fid + "_small", "file_size": 10}, {"file_id": fid, "file_size": size}]}
+    if caption: extra["caption"] = caption
+    if group: extra["media_group_id"] = group
+    msg(None, **extra)
+claude_pane(); say_and_expect("/use img", "Active session: img")
+n = len(sent()); photo("p1", caption="what is in this screenshot?")
+keys = typed()
+inbox = sorted(glob.glob(RUN + "/inbox/img/*p*")) if (glob := __import__("glob")) else []
+check("photo saved in the bridge inbox, largest size", inbox and open(inbox[-1], "rb").read() == b"JPEGDATA-p1", inbox)
+check("photo + caption sent at once: caption + file path, one line, then Enter",
+      "what is in this screenshot?" in keys and sent_files(keys) == ["JPEGDATA-p1"] and enters(keys) == 1
+      and keys[-1] in "\r\n", repr(keys[-120:]))
+check("phone told it was sent", expect("Sent", start=n))
+claude_pane(); n = len(sent()); photo("p2")
+check("photo without caption: held, phone told", expect("1 file attached", start=n) and typed(2) == "")
+msg("compare this with the design")
+keys = typed()
+check("next message goes with the held photo", "compare this with the design" in keys
+      and sent_files(keys) == ["JPEGDATA-p2"], keys[-200:])
+claude_pane(); photo("p3"); expect("attached"); n = len(sent()); msg("/send")
+keys = typed(); check("/send sends held files alone", "Look at it" in keys and sent_files(keys) == ["JPEGDATA-p3"], keys[-200:])
+claude_pane(); photo("a1", caption="both of these", group="g1"); photo("a2", group="g1")
+keys = typed(10)
+check("album: one message with every photo", "both of these" in keys
+      and sorted(sent_files(keys)) == ["JPEGDATA-a1", "JPEGDATA-a2"] and enters(keys) == 1, repr(keys[-300:]))
+claude_pane("Working… (esc to interrupt)\n"); n = len(sent()); photo("b1", caption="now")
+check("busy session: refused, files kept", expect("Your files stay attached", start=n))
+n = len(sent()); photo("big", caption="x", size=25 * 1024 * 1024)
+check("over 20 MB refused", expect("over 20 MB", start=n))
+check("caption starting with ! refused", (claude_pane(), photo("bang", caption="!rm -rf x"),
+      expect("Refused: a message starting with !", secs=8))[2])
+subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
+
+print("--- voice notes (optional add-on)")
+def voice(fid, words, duration=5):
+    FILES[f"photos/{fid}.jpg"] = ("SAY:" + words).encode()
+    msg(None, voice={"file_id": fid, "duration": duration, "mime_type": "audio/ogg"})
+claude_pane(); say_and_expect("/use img", "Active session: img")
+n = len(sent()); voice("v0", "hello")
+check("voice off: phone told how to turn it on", expect("Voice notes are off on this Mac.*agb voice-setup", start=n))
+open(BIN + "/ffmpeg", "w").write('#!/bin/bash\nin=""; while [ $# -gt 1 ]; do [ "$1" = "-i" ] && in="$2"; shift; done; cp "$in" "$1"\n')
+open(BIN + "/whisper-cli", "w").write('#!/bin/bash\nwhile [ $# -gt 0 ]; do case "$1" in -f) f="$2";; -of) o="$2";; esac; shift; done; '
+                                      'sed "1s/^SAY://" "$f" > "$o.txt"\n')
+os.chmod(BIN + "/ffmpeg", 0o755); os.chmod(BIN + "/whisper-cli", 0o755); open(BIN + "/model.bin", "w").write("m")
+json.dump({"whisper": BIN + "/whisper-cli", "ffmpeg": BIN + "/ffmpeg", "model": BIN + "/model.bin"},
+          open(RUN + "/voice.json", "w"))
+n = len(sent()); voice("v1", "run the unit tests\nand report")
+m = expect("Heard", start=n, secs=10)
+check("voice transcribed, shown with Send / Cancel", m and "run the unit tests and report" in m["text"]
+      and "v:" in json.dumps(m.get("reply_markup")), m)
+check("nothing typed before Send", typed(1) == "")
+vid = re.search(r"v:([0-9a-f]{4}):s", json.dumps(m or {}))[1] if m else "0000"
+tap(f"v:{vid}:s", text=m["text"] if m else "")
+keys = typed()
+check("Send types the heard text into the session (one line)", "run the unit tests and report" in keys
+      and enters(keys) == 1, repr(keys[-80:]))
+claude_pane(); n = len(sent()); voice("v2", "delete everything")
+m = expect("Heard", start=n, secs=10); vid = re.search(r"v:([0-9a-f]{4}):c", json.dumps(m or {}))[1] if m else "0000"
+k = len(sent("editMessageText")); tap(f"v:{vid}:c", text=m["text"] if m else "")
+check("Cancel: nothing typed, message marked", typed(2) == "" and expect("cancelled", "editMessageText", k))
+n = len(sent()); voice("v3", "")
+check("no words heard: told, nothing sent", expect("Could not make out any words", start=n, secs=10))
+n = len(sent()); voice("v4", "x", duration=400)
+check("over 5 minutes refused", expect("over 5 minutes", start=n))
+claude_pane("Working… (esc to interrupt)\n"); n = len(sent()); voice("v5", "later please")
+m = expect("Heard", start=n, secs=10); vid = re.search(r"v:([0-9a-f]{4}):s", json.dumps(m or {}))[1] if m else "0000"
+k = len(sent("answerCallbackQuery")); tap(f"v:{vid}:s")
+check("busy session: Send waits, tap again later", expect("Tap Send again", "answerCallbackQuery", k))
+os.remove(RUN + "/voice.json")
+subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
+
+print("--- agy permission prompts (screen based)")
+def agy_screen(command):
+    return ("Command\n" + "─" * 40 + "\nRequesting permission for:\n   " + command + "\nRun this command?\n"
+            "> 1. Yes, run command\n  2. Yes, and always allow in this conversation\n  4. No, cancel\n"
+            "  ↑/↓ Navigate · tab Amend\nesc to cancel        accept-edits · Gemini 4 Neon · high\n")
+KEYS = T + "/agy-keys.bin"
+def agy_pane(screen):
+    """A pane that shows `screen` and records every key the bridge sends (raw tty)."""
+    open(T + "/agy-screen.txt", "w").write(screen)
+    if os.path.exists(KEYS): os.remove(KEYS)
+    cmd = f"clear; cat {T}/agy-screen.txt; stty raw -echo; exec cat > {KEYS}"
+    if subprocess.run(["tmux", "has-session", "-t", "=ab-tgagy"], env=ENV, capture_output=True).returncode:
+        subprocess.run(["tmux", "new-session", "-d", "-s", "ab-tgagy", "-x", "120", "-y", "30", cmd], env=ENV)
+        subprocess.run(["tmux", "set-option", "-t", "=ab-tgagy:", "@ab_agent", "agy"], env=ENV)
+    else:
+        subprocess.run(["tmux", "respawn-pane", "-k", "-t", "=ab-tgagy:", cmd], env=ENV)
+def keys(secs=5):
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        if os.path.exists(KEYS) and os.path.getsize(KEYS):
+            return open(KEYS, "rb").read()
+        time.sleep(0.2)
+    return b""
+def appr_id(m): return re.search(r"y:([0-9a-f]{4})", json.dumps(m or {}))[1]
+
+n = len(sent()); agy_pane(agy_screen("rm -rf probe.txt"))
+m = expect(r"Allow command\?.*rm -rf probe\.txt", start=n, secs=10)
+check("agy prompt on screen -> Allow/Deny on the phone", m and "y:" in json.dumps(m.get("reply_markup")), m)
+time.sleep(2.5); check("same prompt is not sent twice", len([b for b in sent()[n:] if "Allow command" in b["text"]]) == 1)
+if m:
+    tap("y:" + appr_id(m), text=m["text"])
+    check("Allow presses Enter in agy", keys() == b"\r", keys(0.1))
+n = len(sent()); agy_pane(agy_screen("curl https://example.com"))
+m = expect(r"Allow command\?.*curl", start=n, secs=10)
+if m:
+    tap("n:" + appr_id(m), text=m["text"])
+    check("Deny presses Esc in agy", keys() == b"\x1b", keys(0.1))
+n = len(sent()); agy_pane(agy_screen("echo answered-at-mac"))
+m = expect(r"Allow command\?.*answered-at-mac", start=n, secs=10)
+agy_pane("─" * 40 + "\n> Accept-edits mode: file edits auto-approved\n" + "─" * 40 + "\n? for shortcuts\n")
+check("prompt answered at the Mac -> phone told", expect(r"answered at the Mac", start=n, secs=8))
+if m:
+    k = len(sent("answerCallbackQuery")); tap("y:" + appr_id(m), text=m["text"])
+    check("late tap after the Mac answered: refused, no key", expect("already", "answerCallbackQuery", k) and keys(2) == b"")
+subprocess.run(["tmux", "set-option", "-t", "=ab-tgagy:", "@ab_private", "1"], env=ENV)
+n = len(sent()); agy_pane(agy_screen("echo private-one")); time.sleep(5)
+check("private agy session: no approval sent", not any("private-one" in b["text"] for b in sent()[n:]))
+subprocess.run(["tmux", "kill-session", "-t", "=ab-tgagy"], env=ENV, capture_output=True)
+
+print("--- recovery")
+def hook_event(session, event, payload, timeout=10):
+    token = open(RUN + "/hook_token").read().strip()
+    return httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeout=timeout,
+                      json={"session": session, "event": event, "payload": payload})
+def blocked(tag):  # a message the bridge always sends
+    hook_event("x", "Blocked", {"reason": "test", "tool_name": "Bash", "tool_input": {"command": tag}})
+
+DOWN[0] = True; blocked("WHILE-DOWN-1"); time.sleep(4)
+check("Telegram down: nothing delivered", not any("WHILE-DOWN-1" in b.get("text", "") for b in sent()))
+DOWN[0] = False
+check("Telegram back: queued message delivered", expect("WHILE-DOWN-1", secs=40))
+check("Telegram back: polling recovered", say_and_expect("/help", "/list"))
+
+DOWN[0] = True; blocked("ACROSS-RESTART"); time.sleep(2)
+P.terminate(); P.wait(); DOWN[0] = False; P = bridge()
+check("unsent message survives a bridge restart", expect("ACROSS-RESTART", secs=30))
+
+hook_env = {**ENV, "AGENTBRIDGE_SESSION": "x", "AB_AGENT": "claude"}
+n = len(sent())
+hp = subprocess.Popen([ROOT + "/.venv/bin/agentbridge-hook"], env=hook_env, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, text=True)
+hp.stdin.write(json.dumps({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                           "tool_input": {"command": "touch crash-test"}})); hp.stdin.close()
+m = expect("touch crash-test", start=n, secs=10)
+P.kill(); P.wait(); t0 = time.time()
+try:
+    out = hp.wait(timeout=10) or hp.stdout.read()
+except subprocess.TimeoutExpired:
+    out = "STILL WAITING"
+check("bridge dies mid-approval: hook returns at once, no decision (prompt stays at the Mac)",
+      out in (0, "") and time.time() - t0 < 10, out)
+P = bridge()
+if m:
+    k = len(sent("answerCallbackQuery")); tap("y:" + re.search(r"y:([0-9a-f]{4})", json.dumps(m))[1])
+    check("old Allow button after the restart does nothing", expect("orphaned|no longer waiting", "answerCallbackQuery", k))
+
+n = len(sent()); os.kill(P.pid, 19)  # SIGSTOP: the Mac is asleep
+for i in range(3):
+    msg("/help", age=600 + i)  # sent while asleep, now old
+msg("/status")  # sent just now
+time.sleep(1); os.kill(P.pid, 18)  # SIGCONT: awake
+check("after sleep: old messages summarised once", expect("Ignored 3 messages older than 5 minutes", start=n, secs=15))
+check("after sleep: the fresh message still handled", expect("No active session|▸ ", start=n, secs=10))
+
+BADAUTH[0] = True; time.sleep(4)
+check("token rejected: bridge keeps running", P.poll() is None)
+BADAUTH[0] = False
+check("token fixed: works again without a restart", say_and_expect("/help", "/list"))
+
+print("--- restart")
+P.terminate(); P.wait()
+n_upd = len(UPDATES); P = bridge(); time.sleep(2)
+check("still paired after restart", not os.path.exists(RUN + "/pair_code"))
+n = len(sent()); time.sleep(1.5)
+check("old updates not replayed", len(sent()) == n, sent()[n:])
+check("works after restart", say_and_expect("/help", "/list"))
+
+P.terminate(); P.wait()
+subprocess.run(["tmux", "kill-server"], capture_output=True, env=ENV)
+bad = [n for n, ok in RESULTS if not ok]
+print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
+print("bot token in bridge log:", TOKEN in open(T + "/bridge.log").read())
+sys.exit(1 if bad else 0)
