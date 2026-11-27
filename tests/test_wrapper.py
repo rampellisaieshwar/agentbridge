@@ -75,13 +75,15 @@ def opt(name): return subprocess.run(["tmux", "show-options", "-v", "-t", "=ab-s
 def lit(text, label): return re.search(r"#\[([^\]]*)\] " + label + " ", text).group(1)
 CLICK = "/x/ab click"
 ab.tmuxctl.style_all(True, CLICK); left, right = opt("status-left"), opt("status-right")
-check("on: ON green, OFF dimmed", "green" in lit(left, "ON") and "colour238" in lit(left, "OFF"), left)
+G, R, D, P = ab.tmuxctl.GREEN, ab.tmuxctl.RED, ab.tmuxctl.DIM, ab.tmuxctl.PRIVATE
+check("bar: session name block, then the agent", "ab-st" in left and ab.tmuxctl.NAME in left and "claude" in left, left)
+check("on: ON green, OFF dimmed", lit(right, "ON") == G and lit(right, "OFF") == D, right)
 check("no instruction text", "click" not in left + right, left + right)
-check("shared: private is red", "red" in lit(right, "private"), right)
-ab.tmuxctl.style_all(False, CLICK); left = opt("status-left")
-check("off: OFF red, ON dimmed", "red" in lit(left, "OFF") and "colour238" in lit(left, "ON"), left)
+check("shared: private is red", lit(right, "private") == R, right)
+ab.tmuxctl.style_all(False, CLICK); right = opt("status-right")
+check("off: OFF red, ON dimmed", lit(right, "OFF") == R and lit(right, "ON") == D, right)
 ab.tmuxctl.set_private("st", True); ab.tmuxctl.style_all(True, CLICK); right = opt("status-right")
-check("private: private is green", "green" in lit(right, "private"), right)
+check("private: private is green", lit(right, "private") == P, right)
 check("private session not shared", ab.tmuxctl.shared_names() == [] and ab.tmuxctl.names() == ["st"])
 check("each switch is its own click area", all(f"range=user|{r}" in opt("status-left") + right
                                                 for r in ("on", "off", "private")))

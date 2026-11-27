@@ -213,28 +213,32 @@ def bind_clicks(command):
         tmux("unbind-key", "-n", old)
 
 
-DIM = "bg=colour238,fg=colour245"
-GREEN = "bg=green,fg=black,bold"
-RED = "bg=red,fg=white,bold"
+# Bar colours (24-bit; tmux maps them down on terminals without true colour).
+BAR = "bg=#1b2530,fg=#8796a5"          # the bar itself; also an unlit switch
+NAME = "bg=#2b3947,fg=#e7edf3"         # session name block
+DIM = BAR
+GREEN = "bg=#6cbf84,fg=#0b1a10,bold"   # lit ON
+RED = "bg=#d9534f,fg=#ffffff,bold"     # lit OFF / session visible to the phone
+PRIVATE = "bg=#3f7a55,fg=#ffffff"      # hidden from the phone
 
 
 def switch(range_name, label, style):
-    return f"#[range=user|{range_name}]#[{style}] {label} #[norange default]"
+    return f"#[range=user|{range_name}]#[{style}] {label} #[norange {BAR}]"
 
 
 def style_session(name, bridge_on, click_command=None):
-    """Bar:  📱 name  bridge [ON][OFF]  ...  [private]
-    ON green / OFF red marks the bridge state, the other one is dimmed.
+    """Bar:  [ab-name] agent .............. [ON][OFF][private]
+    The lit one of ON (green) / OFF (red) is the bridge state; the other is dim.
     private is green when the session is hidden from the phone, red when the phone can see it."""
     if click_command:
         bind_clicks(click_command)
         tmux("set-option", "-t", pane(name), "mouse", "on")  # clicks need mouse mode
     private = is_private(name)
-    label = name if agent(name) == "claude" else f"{name} ({agent(name)})"
-    left = (f" 📱 {label}  bridge " + switch("on", "ON", GREEN if bridge_on else DIM)
-            + switch("off", "OFF", DIM if bridge_on else RED) + " ")
-    right = " " + switch("private", "private", GREEN if private else RED) + " "
-    for option, value in (("status-style", "bg=colour236,fg=white"), ("status-left-length", "80"),
+    left = f"#[{NAME}] {PREFIX}{name} #[{BAR}] {agent(name)} "
+    right = (switch("on", "ON", GREEN if bridge_on else DIM)
+             + switch("off", "OFF", DIM if bridge_on else RED)
+             + switch("private", "private", PRIVATE if private else RED))
+    for option, value in (("status-style", BAR), ("status-left-length", "80"),
                           ("status-left", left), ("status-right-length", "40"), ("status-right", right),
                           ("window-status-format", ""), ("window-status-current-format", "")):
         tmux("set-option", "-t", pane(name), option, value)
