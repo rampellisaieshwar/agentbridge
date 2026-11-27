@@ -41,11 +41,16 @@ def _wait_gone():
         time.sleep(0.2)
 
 
-def install(command, log_file, workdir):
+# Keep-awake modes. caffeinate -s only holds while on AC power, so on battery the Mac sleeps
+# normally; -i holds on battery too. Neither can stop lid-closed sleep on battery.
+AWAKE_FLAGS = {"always": ["/usr/bin/caffeinate", "-i"], "charger": ["/usr/bin/caffeinate", "-s"], "never": []}
+
+
+def install(command, log_file, workdir, awake="charger"):
     """(Re)install and start: runs `command` (a list) at login, restarted if it dies."""
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
     os.makedirs(os.path.dirname(PLIST), exist_ok=True)
-    args = ["/usr/bin/caffeinate", "-i", *command]
+    args = [*AWAKE_FLAGS.get(awake, AWAKE_FLAGS["charger"]), *command]
     esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     items = "".join(f"<string>{esc(x)}</string>" for x in args)
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>

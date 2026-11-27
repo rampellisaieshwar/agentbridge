@@ -25,8 +25,22 @@ launchd.PLIST = os.path.join(tempfile.mkdtemp(), "LaunchAgents", "x.plist")
 launchd._launchctl = lambda *a: calls.append(a) or type("R", (), {"returncode": 0, "stdout": "state = running\npid = 7", "stderr": ""})()
 launchd.install(["/opt/homebrew/bin/agentbridge", "bridge"], "/tmp/x/logs/bridge.log", "/tmp/x & y")
 plist = plistlib.load(open(launchd.PLIST, "rb"))
-check("plist runs the bridge under caffeinate (keeps the Mac awake)",
-      plist["ProgramArguments"] == ["/usr/bin/caffeinate", "-i", "/opt/homebrew/bin/agentbridge", "bridge"], plist)
+check("default keep-awake = only while charging (caffeinate -s)",
+      plist["ProgramArguments"] == ["/usr/bin/caffeinate", "-s", "/opt/homebrew/bin/agentbridge", "bridge"], plist)
+for mode, prefix in (("always", ["/usr/bin/caffeinate", "-i"]), ("never", []), ("bogus", ["/usr/bin/caffeinate", "-s"])):
+    launchd.install(["/x/agentbridge", "bridge"], "/tmp/x/l.log", "/tmp", mode)
+    args = plistlib.load(open(launchd.PLIST, "rb"))["ProgramArguments"]
+    check(f"keep-awake '{mode}' -> {' '.join(prefix) or 'no caffeinate'}", args == prefix + ["/x/agentbridge", "bridge"], args)
+
+from agentbridge import cli, config
+installs = []
+cli.install_service = lambda: installs.append(cli.awake_mode())
+cli.service_state = lambda: ("running", "1")
+check("no setting yet -> charger", cli.awake_mode() == "charger")
+cli.cmd_awake(type("A", (), {"mode": "always"})())
+check("agb awake always: saved and bridge restarted with it", config.read_config()["AWAKE"] == "always" and installs == ["always"], installs)
+cli.cmd_awake(type("A", (), {"mode": "charger"})())
+check("agb awake charger: back to charger", cli.awake_mode() == "charger" and installs[-1] == "charger")
 check("plist: start at login, restart if it dies", plist["RunAtLoad"] and plist["KeepAlive"])
 check("plist: special characters escaped", plist["WorkingDirectory"] == "/tmp/x & y")
 check("install enables before starting", [c[0] for c in calls].index("enable") < [c[0] for c in calls].index("bootstrap"), calls)

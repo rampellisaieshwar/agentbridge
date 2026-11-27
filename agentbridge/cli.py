@@ -7,7 +7,8 @@
   agb attach <name>
   agb kill <name>
 
-  agb on                 turn the bridge on (phone can reach sessions, Mac kept awake)
+  agb on                 turn the bridge on (phone can reach sessions)
+  agb awake [charger|always|never]   when the bridge keeps the Mac awake (default: charger)
   agb off                turn it off (stays off after restart; sessions keep running)
   agb toggle             switch on<->off (or click ON / OFF in the bottom bar)
   agb status             on/off, bot, pairing, sessions
@@ -292,8 +293,30 @@ def cmd_bridge(_):
     bridge.run()
 
 
+AWAKE_MODES = {"charger": "kept awake only while charging", "always": "kept awake (also on battery)",
+               "never": "sleeps normally"}
+
+
+def awake_mode():
+    mode = config.read_config().get("AWAKE", "charger")
+    return mode if mode in AWAKE_MODES else "charger"
+
+
 def install_service():
-    require_service().install([launcher("agentbridge"), "bridge"], LOG, config.HOME)
+    require_service().install([launcher("agentbridge"), "bridge"], LOG, config.HOME, awake_mode())
+
+
+def cmd_awake(a):
+    """When the bridge keeps the Mac awake: charger (default), always, or never."""
+    if not a.mode:
+        print(f"Keep-awake: {awake_mode()} (Mac {AWAKE_MODES[awake_mode()]}). "
+              "Change: agb awake charger|always|never")
+        return
+    config.write_config({"AWAKE": a.mode})
+    if service_state()[0] == "running":
+        install_service()  # restart under the new keep-awake setting
+    print(f"Keep-awake: {a.mode}. While the bridge is on, the Mac is {AWAKE_MODES[a.mode]}."
+          + (" On battery it can sleep, and the phone can't reach it then." if a.mode == "charger" else ""))
 
 
 def cmd_service(a):
@@ -375,7 +398,7 @@ def cmd_on(_):
     install_service()
     tmuxctl.style_all(service_state()[0] == "running", CLICK)
     sent = notify("🟢 Bridge is on. Your sessions are reachable again.")
-    print("Bridge ON: reachable from your phone, Mac kept awake, starts at login."
+    print(f"Bridge ON: reachable from your phone, Mac {AWAKE_MODES[awake_mode()]}, starts at login."
           + ("" if sent else " (Could not message the phone.)"))
 
 
@@ -571,7 +594,7 @@ def cmd_token(a):
 def cmd_status(_):
     state, pid = service_state()
     on = state == "running"
-    print(f"Bridge:    {'ON' if on else 'OFF'}" + (f" (pid {pid}, keeping the Mac awake)" if on else
+    print(f"Bridge:    {'ON' if on else 'OFF'}" + (f" (pid {pid}; Mac {AWAKE_MODES[awake_mode()]})" if on else
           ("" if state is None else f" ({state})")))
     bot = telegram("getMe") if env_value("TELEGRAM_BOT_TOKEN") else None
     print(f"Token:     {config.token_location() or 'not set (agentbridge token)'}")
@@ -655,6 +678,9 @@ def main():
     tok = sub.add_parser("token")  # set (or --clear) the Telegram bot token
     tok.add_argument("--clear", action="store_true")
     tok.set_defaults(fn=cmd_token)
+    awake = sub.add_parser("awake")  # when the bridge keeps the Mac awake
+    awake.add_argument("mode", nargs="?", choices=sorted(AWAKE_MODES))
+    awake.set_defaults(fn=cmd_awake)
     pin = sub.add_parser("pin")  # set the PIN for /unlock from the phone (or --clear)
     pin.add_argument("--clear", action="store_true")
     pin.set_defaults(fn=cmd_pin)

@@ -36,7 +36,7 @@ agentbridge setup
 
 1. **Check the Mac** — verifies `tmux` (offering `brew install tmux` if missing) and checks which of `claude`, `codex`, and `agy` are on `PATH`.
 2. **Telegram bot** — guides you through creating a bot with `@BotFather`, validates the token against Telegram, and stores it in the macOS Keychain (falling back to `~/.agentbridge/config.env` only if the Keychain is unavailable).
-3. **Background service** — installs and starts a `launchd` user agent (`com.agentbridge.bridge`) under `caffeinate -i` so the bridge starts at login and prevents idle sleep while on.
+3. **Background service** — installs and starts a `launchd` user agent (`com.agentbridge.bridge`) so the bridge starts at login; by default it keeps the Mac awake only while charging (`caffeinate -s`, see `agb awake`).
 4. **Pair your phone** — prints a one-time 6-digit `/pair <code>` command generated on the Mac and waits until you send it from a private Telegram chat.
 5. **Optional features** — asks before enabling each one:
    - Shell aliases in `~/.zshrc` (or `~/.bashrc` for bash, backing up the file to `*.agentbridge-backup` first) so `claude` and `codex` start bridged.
@@ -62,6 +62,7 @@ Bridged tmux sessions display a clickable status bar with `ON` / `OFF` (bridge t
 | Command | Description |
 | --- | --- |
 | `agb on` / `agb off` | Start or stop the background bridge (`agb off` keeps it off after restart and releases keep-awake; sessions keep running). |
+| `agb awake [charger\|always\|never]` | When the bridge keeps the Mac awake. Default `charger`: awake only while plugged in, so on battery the Mac sleeps normally (and the phone can't reach it then). |
 | `agb status` | Show bridge state, token location, bot/pairing status, and running sessions. |
 | `agb list` | List bridged sessions with state, mode, and `shared`/`private`. |
 | `agb attach <name>` | Attach your terminal to a bridged session. |

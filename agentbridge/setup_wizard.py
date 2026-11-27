@@ -93,7 +93,8 @@ def setup_service(cli):
     if state != "running":
         say("     ✗ The bridge did not start. Its log: " + cli.LOG)
         return False
-    say("     ✓ Running. It starts at login and keeps the Mac awake while it is on (agb off to stop).")
+    say("     ✓ Running. It starts at login. While charging it keeps the Mac awake so the phone can reach it;\n"
+        "       on battery the Mac sleeps normally (change with: agb awake always|charger|never).")
     return True
 
 
