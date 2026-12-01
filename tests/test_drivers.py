@@ -47,6 +47,18 @@ check("install enables before starting", [c[0] for c in calls].index("enable") <
 calls.clear(); launchd.stop()
 check("stop disables (stays off after restart) and stops", [c[0] for c in calls][:2] == ["disable", "bootout"], calls)
 
+
+print("--- delegation rules in bridged Claude settings")
+import json as _json
+from agentbridge import cli as _cli
+_s = _json.load(open(_cli.render_hooks()))
+check("agy skip-permissions pre-approved", any("agy --dangerously-skip-permissions" in r for r in _s["permissions"]["allow"]), _s.get("permissions"))
+check("auto mode keeps its defaults", _s["autoMode"]["allow"][0] == "$defaults" and _s["autoMode"]["environment"][0] == "$defaults")
+check("hooks still there", "PreToolUse" in _s["hooks"])
+from agentbridge import policy as _policy
+check("phone turns still block the flag", _policy.check("Bash", {"command": "agy --dangerously-skip-permissions -p hi"}, "/tmp") is not None)
+
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
 sys.exit(1 if bad else 0)
+

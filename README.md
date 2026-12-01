@@ -51,6 +51,8 @@ agentbridge setup
 
 With shell aliases enabled, running `claude`, `codex`, or `agy` starts the agent inside a bridged tmux session named after the current directory and attaches to it. Non-interactive invocations pass straight through to the plain CLI unbridged: subcommands, print/help/version flags, pipes, nested tmux, permission-bypass flags, a custom `--settings` (Claude), or a session opened in the bridge's own directory. Without aliases, `agb claude` (or `agb codex`, `agb agy`) starts one bridged.
 
+**Handing tasks to agy:** in bridged Claude sessions, AgentBridge pre-approves `agy --dangerously-skip-permissions ...` so Claude Code's auto mode doesn't refuse it when Claude delegates a task to agy. Turns started from the phone are still blocked by the block list. To turn this off, add `ALLOW_DELEGATION=0` to `~/.agentbridge/config.env`.
+
 To start a normal unbridged session at any time, bypass the alias:
 
 ```sh
