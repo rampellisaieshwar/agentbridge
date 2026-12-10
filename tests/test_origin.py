@@ -58,6 +58,22 @@ m = os.path.join(RUN, "remote", "a1"); d = json.load(open(m)); d["t"] -= 600; js
 check("agy: same phone prompt still running 10 min later -> still blocked", denied(agy("rm -rf build", "clean up please")))
 check("agy: a different prompt typed at the Mac -> allowed", agy("rm -rf build", "something else") == "")
 
+print("--- agy started by a bridged claude / codex (it inherits AB_AGENT)")
+def nested(cmd, parent="claude"):
+    return hook({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                 "lastUserInput": "the prompt claude gave agy", "cwd": "/Users/x/proj"}, agent=parent, session="n1")
+policy.mark_remote(RUN, "n1", "ask agy"); hook(PROMPT, session="n1")
+check("nested agy in a phone turn -> rm -rf blocked", denied(nested("rm -rf build")))
+check("nested agy under codex -> blocked too", denied(nested("rm -rf build", "codex")))
+check("denial is in agy's own format", '"decision": "deny"' in nested("rm -rf build"))
+hook(PROMPT, session="n1")
+check("nested agy in a Mac turn -> rm -rf allowed", nested("rm -rf build") == "")
+for cmd in ("env -u AGENTBRIDGE_SESSION -u AB_AGENT agy -p x", "unset AGENTBRIDGE_SESSION; agy -p x",
+            "AB_AGENT=agy agy -p x", "env -i /usr/local/bin/agy -p x"):
+    check(f"phone turn cannot switch the hooks off: {cmd[:30]}", policy.check("Bash", {"command": cmd}, "/Users/x/proj"))
+for cmd in ("env | sort", "sort -u names.txt", "echo $AB_AGENT"):
+    check(f"still allowed: {cmd}", not policy.check("Bash", {"command": cmd}, "/Users/x/proj"))
+
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
 sys.exit(1 if bad else 0)

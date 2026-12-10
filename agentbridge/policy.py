@@ -30,6 +30,10 @@ BASH_RULES = [
     (r"\blaunchctl\b|\bcsrutil\b|\bspctl\b|\bsecurity\s+(find|dump|delete)-", "system change"),
     (r"\btmux\b", "tmux from inside a bridged session"),
     (r"dangerously-skip-permissions|\bbypassPermissions\b", "permission bypass"),
+    # dropping the variables that switch the hooks on would run a delegated agent unfiltered
+    (r"(\bunset\s+(-\S+\s+)*|(\s-u\s*|--unset[= ]))['\"]?(AGENTBRIDGE_|AB_)\w+"
+     r"|\b(AGENTBRIDGE_SESSION|AB_AGENT|AB_PROJECT)=|\benv\s+(-i\b|--ignore-environment\b|-\s)",
+     "permission bypass"),
     (CREDS, "credential file"),
     (SELF, "bridge or Claude settings"),
 ]

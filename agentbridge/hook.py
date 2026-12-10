@@ -80,8 +80,8 @@ def post(body, timeout):
         return json.load(r)
 
 
-def deny_tool(reason):
-    if AGENT == "agy":
+def deny_tool(reason, agy=False):
+    if agy or AGENT == "agy":
         print(json.dumps({"decision": "deny", "reason": reason}))
         return
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -89,7 +89,7 @@ def deny_tool(reason):
                                              "permissionDecisionReason": reason}}))
 
 
-def pre_tool(session, payload):
+def pre_tool(session, payload, agy=False):
     try:
         from agentbridge import policy
         # Typed at the Mac: the person is right there, so the agent behaves exactly as without
@@ -113,7 +113,7 @@ def pre_tool(session, payload):
     except Exception:
         pass
     deny_tool(f"Blocked by AgentBridge remote policy: {reason}. Do not retry or work around "
-              "this. Tell the user it needs to be done at the Mac.")
+              "this. Tell the user it needs to be done at the Mac.", agy)
     try:
         post({"session": session, "event": "Blocked", "payload": {
             "reason": reason, "tool_name": payload.get("tool_name"),
@@ -147,10 +147,20 @@ def main():
         payload = json.load(sys.stdin)
     except ValueError:
         return
-    if AGENT == "agy":
+    # agy is told by what it sends (camelCase), not by AB_AGENT: an agy started by a bridged Claude
+    # or codex inherits that session's variables, and its plugin switches on with them.
+    agy = AGENT == "agy" or "hookEventName" in payload
+    if agy:
         payload = from_agy(payload)
         if payload["hook_event_name"] != "PreToolUse":
             print("{}")  # agy expects a JSON object back from every hook
+        if AGENT != "agy":
+            # nested: the block list follows the turn that started it, and nothing else of it is
+            # reported (its replies are not the session's replies)
+            if payload["hook_event_name"] == "PreToolUse":
+                payload["last_user_input"] = None
+                pre_tool(session, payload, agy)
+            return
     event = payload.get("hook_event_name", "")
     if event == "PreToolUse":
         pre_tool(session, payload)
