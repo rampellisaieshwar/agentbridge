@@ -14,20 +14,31 @@ import time
 from . import config
 
 
+PLAIN = {"✓": "OK", "✗": "X", "•": "-", "…": "...", "–": "-"}
+
+
 def say(text=""):
-    print(text, flush=True)
+    try:
+        print(text, flush=True)
+    except UnicodeEncodeError:  # older Windows consoles (cp1252 etc.) can't show these symbols
+        for symbol, plain in PLAIN.items():
+            text = text.replace(symbol, plain)
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, "replace").decode(enc), flush=True)
 
 
 def ask(question, default=True):
     hint = "[Y/n]" if default else "[y/N]"
+    prompt = f"  {question} {hint} "
     while True:
-        answer = input(f"  {question} {hint} ").strip().lower()
+        answer = input(prompt).strip().lower()
         if not answer:
             return default
         if answer in ("y", "yes"):
             return True
         if answer in ("n", "no"):
             return False
+        prompt = f"  Please enter yes or no {hint} "
 
 
 def secret(prompt):
@@ -38,6 +49,17 @@ def secret(prompt):
 # ---- 1. this Mac ------------------------------------------------------------------------
 
 def check_machine():
+    if sys.platform == "win32":
+        from .drivers import winhost
+        binary = winhost._binary()
+        found = os.path.isfile(binary) or shutil.which(binary)
+        say("1/6  Checking this Windows PC")
+        say(f"     {'✓' if found else '✗'} abhost" + ("" if found else "  (install abhost.exe or set ABHOST_BIN)"))
+        if not found:
+            return None
+        agents = [a for a in ("claude", "codex", "agy") if shutil.which(a)]
+        say("     Agents found: " + (", ".join(agents) if agents else "none"))
+        return agents or None
     say("1/6  Checking this Mac")
     tmux = shutil.which("tmux")
     say(f"     {'✓' if tmux else '✗'} tmux" + ("" if tmux else "  (needed: it keeps agent sessions reachable)"))
@@ -78,7 +100,7 @@ def setup_token(cli):
         token = secret("Paste the token (it is not shown): ")
         bot, where = cli.save_token(token)
         if bot:
-            say(f"     ✓ @{bot}, token saved in the {'macOS Keychain' if where == 'keychain' else 'config file'}")
+            say(f"     ✓ @{bot}, token saved in the {('Windows Credential Manager' if sys.platform == 'win32' else 'macOS Keychain') if where == 'keychain' else 'config file'}")
             return bot
         say("     ✗ Telegram did not accept that token. Check it was copied whole.")
     return None
@@ -88,11 +110,21 @@ def setup_token(cli):
 
 def setup_service(cli):
     say("\n3/6  Background service")
+    if sys.platform == "win32":
+        while True:
+            mode = input("  Keep awake (charger/always/never) [charger]: ").strip().lower() or "charger"
+            if mode in ("charger", "always", "never"):
+                break
+            say("     Choose charger, always, or never.")
+        config.write_config({"AWAKE": mode})
     cli.install_service()
     state, _ = cli.service_state()
     if state != "running":
         say("     ✗ The bridge did not start. Its log: " + cli.LOG)
         return False
+    if sys.platform == "win32":
+        say("     ✓ Running at login. Change sleep behavior with agb awake always|charger|never.")
+        return True
     say("     ✓ Running. It starts at login. While charging it keeps the Mac awake so the phone can reach it;\n"
         "       on battery the Mac sleeps normally (change with: agb awake always|charger|never).")
     return True
@@ -128,7 +160,7 @@ def setup_pairing(bot, wait=300):
     deadline = time.time() + wait
     while time.time() < deadline:
         if paired_chat():
-            say("     ✓ Paired. Only that chat can control this Mac.")
+            say("     ✓ Paired. Only that chat can control this device.")
             return True
         time.sleep(1)
     say("     Not paired yet. Run `agentbridge setup` again when you are ready.")
@@ -138,18 +170,36 @@ def setup_pairing(bot, wait=300):
 # ---- 5. options --------------------------------------------------------------------------
 
 def rc_file():
+    if sys.platform == "win32":
+        try:
+            result = subprocess.run(["powershell.exe", "-NoProfile", "-Command", "$PROFILE.CurrentUserCurrentHost"],
+                                    capture_output=True, text=True, timeout=10)
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return os.path.join(os.path.expanduser("~"), "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1")
     shell = os.path.basename(os.environ.get("SHELL", "zsh"))
     return os.path.expanduser("~/.bashrc" if shell == "bash" else "~/.zshrc")
 
 
 def alias_lines(cli, agents):
+    if sys.platform == "win32":
+        exe = cli.launcher("agentbridge").replace("'", "''")
+        return [f"function global:{a} {{ & '{exe}' {a} @args }}" for a in agents]
     return [f'alias {a}="{cli.launcher("agentbridge")} {a}"' for a in agents]
 
 
 def install_aliases(lines, rc):
     """Add the alias lines; an older `alias claude=…` pointing elsewhere is commented out
     (a backup of the file is kept first). Returns what changed."""
-    text = open(rc).read() if os.path.exists(rc) else ""
+    if os.path.exists(rc):
+        with open(rc, encoding="utf-8") as f:
+            text = f.read()
+    else:
+        text = ""
+    if sys.platform == "win32":
+        return _install_profile(lines, rc, text)
     if all(line in text.splitlines() for line in lines):
         return "already there"
     if text:
@@ -166,6 +216,48 @@ def install_aliases(lines, rc):
     with open(rc, "w") as f:
         f.write("\n".join(out).lstrip("\n") + "\n")
     return "added"
+
+
+PROFILE_BEGIN = "# >>> AgentBridge aliases >>>"
+PROFILE_END = "# <<< AgentBridge aliases <<<"
+
+
+def _profile_parts(text):
+    pattern = re.compile(r"(?ms)^" + re.escape(PROFILE_BEGIN) + r"\s*\n.*?^" + re.escape(PROFILE_END) + r"[ \t]*(?:\r?\n|$)")
+    matches = list(pattern.finditer(text))
+    return pattern.sub("", text), matches
+
+
+def _install_profile(lines, rc, text):
+    outside, blocks = _profile_parts(text)
+    old = []
+    for block in blocks:
+        old.extend(line for line in block.group().splitlines() if line.startswith("function global:"))
+    by_name = {line.split(" {", 1)[0]: line for line in old + lines}
+    block = "\n".join([PROFILE_BEGIN, *by_name.values(), PROFILE_END]) + "\n"
+    result = outside.rstrip("\r\n") + ("\n\n" if outside.strip() else "") + block
+    if result == text:
+        return "already there"
+    os.makedirs(os.path.dirname(os.path.abspath(rc)), exist_ok=True)
+    if os.path.exists(rc):
+        shutil.copy2(rc, rc + ".agentbridge-backup")
+    with open(rc, "w", encoding="utf-8", newline="\n") as f:
+        f.write(result)
+    return "added"
+
+
+def remove_aliases(rc):
+    if not os.path.exists(rc):
+        return False
+    with open(rc, encoding="utf-8") as f:
+        text = f.read()
+    result, blocks = _profile_parts(text)
+    if not blocks:
+        return False
+    shutil.copy2(rc, rc + ".agentbridge-backup")
+    with open(rc, "w", encoding="utf-8", newline="\n") as f:
+        f.write(result)
+    return True
 
 
 def setup_options(cli, agents):
@@ -187,7 +279,9 @@ def setup_options(cli, agents):
     if ask("Set a PIN now?", default=False):
         cli.cmd_pin(type("A", (), {"clear": False})())
         choices["pin"] = True
-    say("     Voice notes: speech-to-text on this Mac (whisper.cpp + ffmpeg, about 500 MB).")
+    if sys.platform == "win32":
+        return choices
+    say("     Voice notes: speech-to-text on this " + ("PC" if sys.platform == "win32" else "Mac") + " (whisper.cpp + ffmpeg, about 500 MB).")
     if ask("Turn on voice notes?", default=False):
         cli.cmd_voice_setup(type("A", (), {"remove": False, "model": "small"})())
         choices["voice"] = True
@@ -209,12 +303,15 @@ def run(cli):
         return 1
     if not setup_pairing(bot):
         return 1
-    setup_options(cli, agents)
+    choices = setup_options(cli, agents)
     say("\n6/6  Test message")
-    sent = cli.notify("✅ AgentBridge is set up on this Mac. Send /help to see what you can do.")
+    sent = cli.notify("✅ AgentBridge is set up on this " + ("Windows PC" if sys.platform == "win32" else "Mac") + ". Send /help to see what you can do.")
     say("     ✓ Sent: check your phone." if sent else "     ✗ Could not reach the phone; see agb logs.")
+    bridged = [a for a in agents if a != "agy" or "agy" in choices]
+    start = ("start an agent as usual (" + " / ".join(bridged) + ")" if "aliases" in choices else
+             "start an agent bridged with " + " / ".join("agb " + a for a in bridged))
     say("\nDone. Next:\n"
-        "  • Open a new terminal tab and start an agent as usual (claude / codex / agy).\n"
+        f"  • Open a new terminal tab and {start}.\n"
         "  • On the phone: /list, /watch <name>, or just reply to a message.\n"
         "  • agb status   shows everything;   agb off / agb on   switches the bridge.")
     return 0

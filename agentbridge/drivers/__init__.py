@@ -13,7 +13,10 @@ service   keeps the bridge running in the background, at login, and the machine 
 """
 import sys
 
-from . import tmux as terminal  # noqa: F401  (re-exported)
+if sys.platform == "win32":
+    from . import winhost as terminal
+else:
+    from . import tmux as terminal
 
 # The contract every driver must meet (tests/test_drivers.py checks it).
 TERMINAL_API = ("names", "alive", "capture", "state", "agent", "set_agent", "send_text", "escape", "mode",
@@ -21,7 +24,9 @@ TERMINAL_API = ("names", "alive", "capture", "state", "agent", "set_agent", "sen
                 "style_all", "agy_prompt", "agy_answer", "new_session", "attach", "kill")
 SERVICE_API = ("install", "uninstall", "stop", "state", "running", "installed")
 
-if sys.platform == "darwin":
+if sys.platform == "win32":
+    from . import winsched as service
+elif sys.platform == "darwin":
     from . import launchd as service
 else:  # pragma: no cover - not built yet
     service = None

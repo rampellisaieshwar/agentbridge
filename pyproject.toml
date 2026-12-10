@@ -1,16 +1,16 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentbridge-tg"  # PyPI name ("agentbridge" is taken); commands stay agentbridge / agb
-version = "0.1.4"
-description = "Reach Claude Code, Codex and agy sessions on your Mac from Telegram"
+version = "0.2.0"
+description = "Reach Claude Code, Codex and agy sessions on your Mac or Windows PC from Telegram"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-classifiers = ["Operating System :: MacOS", "Environment :: Console", "Topic :: Software Development"]
+classifiers = ["Operating System :: MacOS", "Operating System :: Microsoft :: Windows", "Environment :: Console", "Topic :: Software Development"]
 dependencies = ["httpx>=0.27"]  # pure Python: no compiler needed for brew install
 
 [project.urls]

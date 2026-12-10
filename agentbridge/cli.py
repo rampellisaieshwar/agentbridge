@@ -20,7 +20,8 @@
   agb service uninstall
   agb service status
   agb logs               follow the bridge log
-  agb token [--clear]   set the Telegram bot token (kept in the macOS Keychain)
+  agb token [--clear]   set the Telegram bot token (kept in the macOS Keychain /
+                        Windows Credential Manager)
   agb pin [--clear]      set the PIN that /unlock asks for on the phone
   agb voice-setup [--remove] [--model small|base]
                         optional: voice notes from the phone (installs speech-to-text)
@@ -50,7 +51,7 @@ LOG = config.LOG_FILE
 def launcher(name):
     """Path to one of our commands that survives upgrades: prefer the stable link on PATH
     (e.g. /opt/homebrew/bin/agentbridge) when it points at this very install."""
-    own = os.path.join(os.path.dirname(sys.executable), name)
+    own = os.path.join(os.path.dirname(sys.executable), name + (".exe" if sys.platform == "win32" else ""))
     found = shutil.which(name)
     if found and os.path.exists(own) and os.path.realpath(found) == os.path.realpath(own):
         return found
@@ -66,8 +67,25 @@ CLAUDE_EVENTS = [("SessionStart", None), ("UserPromptSubmit", None), ("PreToolUs
                  ("StopFailure", None), ("SessionEnd", None)]
 
 
+def _powershell_encoded(argv):
+    import base64
+    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+    script = "& " + " ".join(map(quote, argv)) + "; exit $LASTEXITCODE"
+    return base64.b64encode(script.encode("utf-16le")).decode("ascii")
+
+
+def windows_agent_command(argv):
+    if sys.platform == "win32" and argv[0].lower().endswith((".cmd", ".bat")):
+        return ["powershell.exe", "-NoProfile", "-EncodedCommand", _powershell_encoded(argv)]
+    return argv
+
+
 def hook_command():
-    return f"'{launcher('agentbridge-hook')}'"
+    path = launcher("agentbridge-hook")
+    if sys.platform == "win32":
+        argv = [path] if path.lower().endswith(".exe") else [sys.executable, "-m", "agentbridge.hook"]
+        return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + _powershell_encoded(argv)
+    return f"'{path}'"
 
 
 def render_hooks():
@@ -108,8 +126,14 @@ def codex_hooks():
     """codex reads hooks from config; `-c hooks={...}` (inline TOML) applies them to this session
     only. Same event names and JSON as Claude, so hook.py serves both. codex asks once to trust
     new or changed hooks; the command never changes, so that is a one-time click."""
+    command = hook_command()
+    # Windows: TOML literal strings ('...'). PowerShell drops double quotes on the way to a .cmd,
+    # which is what npm installs codex as; our Windows command holds no quotes of either kind.
+    quoted = f"'{command}'" if sys.platform == "win32" else json.dumps(command)
+    kind = "'command'" if sys.platform == "win32" else '"command"'
+
     def handler(timeout):
-        return '{type="command",command="%s",timeout=%d}' % (hook_command().replace('"', '\\"'), timeout)
+        return "{type=%s,command=%s,timeout=%d}" % (kind, quoted, timeout)
     events = [("SessionStart", 10), ("UserPromptSubmit", 10), ("PreToolUse", 10),
               ("PermissionRequest", 720), ("PostToolUse", 10), ("Stop", 15)]
     return "hooks={" + ",".join(f"{e}=[{{hooks=[{handler(t)}]}}]" for e, t in events) + "}"
@@ -174,9 +198,12 @@ def cmd_new(a):
     if any("dangerously" in x or x in ("--permission-mode", "--settings") for x in a.extra):
         sys.exit("extra args may not change permissions or settings")
     env = session_env(a.name, directory, "claude")
-    command = [os.environ.get("AB_CLAUDE_BIN", "claude"), "--settings", render_hooks(),
+    binary = os.environ.get("AB_CLAUDE_BIN", "claude")
+    if sys.platform == "win32":
+        binary = shutil.which(binary) or binary
+    command = [binary, "--settings", render_hooks(),
                "--permission-mode", a.mode, *a.extra]
-    error = tmuxctl.new_session(a.name, directory, env, command)
+    error = tmuxctl.new_session(a.name, directory, env, windows_agent_command(command))
     if error:
         sys.exit(error)
     tmuxctl.set_agent(a.name, "claude")
@@ -237,6 +264,17 @@ def wants_plain(args, tty, env, agent_name="claude"):
 def inside_bridge(directory):
     """A session in the bridge's own folder could rewrite the bridge (and its block list)
     from the phone, because the policy lets a project edit its own files. Never bridge it."""
+    if sys.platform == "win32":
+        import ntpath
+        d = ntpath.normcase(ntpath.realpath(directory))
+        for root in policy.ROOTS:
+            root = ntpath.normcase(ntpath.realpath(root))
+            try:
+                if ntpath.commonpath([d, root]) == root:
+                    return True
+            except ValueError:
+                pass
+        return False
     d = os.path.realpath(directory)
     return any(d == root or d.startswith(root + "/") for root in policy.ROOTS)
 
@@ -258,6 +296,12 @@ def session_env(name, directory, agent_name):
     return env
 
 
+def _exec_plain(binary, args):
+    if sys.platform == "win32":
+        raise SystemExit(subprocess.call(windows_agent_command([binary, *args])))
+    os.execv(binary, [binary, *args])
+
+
 def cmd_agent(agent_name, args):
     """Drop-in for `claude` / `codex` / `agy`: same args, same permission mode, but inside a
     bridged tmux session with the bridge's hooks loaded for this session only."""
@@ -268,21 +312,21 @@ def cmd_agent(agent_name, args):
     if reason:
         if reason.startswith("permission"):
             print(f"agentbridge: not bridged ({reason})", file=sys.stderr)
-        os.execv(binary, [binary, *args])
+        _exec_plain(binary, args)
     directory = os.getcwd()
     if inside_bridge(directory):
         print("agentbridge: not bridged (this is the bridge's own folder)", file=sys.stderr)
-        os.execv(binary, [binary, *args])
+        _exec_plain(binary, args)
     if agent_name == "agy" and not os.environ.get("AB_AGY_BIN") and not agy_plugin_installed():
         print("agentbridge: not bridged (run `agb agy-setup` once to bridge agy)", file=sys.stderr)
-        os.execv(binary, [binary, *args])
+        _exec_plain(binary, args)
     name = auto_name(directory, set(tmuxctl.names()))
     size = shutil.get_terminal_size((120, 40))
     error = tmuxctl.new_session(name, directory, session_env(name, directory, agent_name),
-                                [binary, *hook_args(agent_name), *args], size.columns, size.lines)
+                                windows_agent_command([binary, *hook_args(agent_name), *args]), size.columns, size.lines)
     if error:
         print(f"agentbridge: could not start a session ({error}), starting plain {agent_name}", file=sys.stderr)
-        os.execv(binary, [binary, *args])
+        _exec_plain(binary, args)
     tmuxctl.set_agent(name, agent_name)
     tmuxctl.style_session(name, service_state()[0] == "running", CLICK)
     tmuxctl.attach(name)
@@ -306,8 +350,25 @@ def cmd_kill(a):
     tmuxctl.kill(a.name)
 
 
-def cmd_bridge(_):
+def cmd_bridge(args):
     """Run the bridge in this terminal (the background service runs exactly this)."""
+    if sys.platform == "win32":
+        from .drivers.winpower import keep_awake
+        if args.service_log:
+            from contextlib import redirect_stderr, redirect_stdout
+            from .drivers.winsched import publish_pid
+            with open(args.service_log, "a", encoding="utf-8", buffering=1) as output, \
+                    redirect_stdout(output), redirect_stderr(output), publish_pid():
+                from . import bridge
+                keep_awake(args.keep_awake)
+                try:
+                    bridge.run()
+                except Exception:
+                    import traceback
+                    traceback.print_exc()
+                    raise
+            return
+        keep_awake(os.environ.get("AB_KEEP_AWAKE", "never"))
     from . import bridge
     bridge.run()
 
@@ -327,14 +388,15 @@ def install_service():
 
 def cmd_awake(a):
     """When the bridge keeps the Mac awake: charger (default), always, or never."""
+    machine = "PC" if sys.platform == "win32" else "Mac"
     if not a.mode:
-        print(f"Keep-awake: {awake_mode()} (Mac {AWAKE_MODES[awake_mode()]}). "
+        print(f"Keep-awake: {awake_mode()} ({machine} {AWAKE_MODES[awake_mode()]}). "
               "Change: agb awake charger|always|never")
         return
     config.write_config({"AWAKE": a.mode})
     if service_state()[0] == "running":
         install_service()  # restart under the new keep-awake setting
-    print(f"Keep-awake: {a.mode}. While the bridge is on, the Mac is {AWAKE_MODES[a.mode]}."
+    print(f"Keep-awake: {a.mode}. While the bridge is on, the {machine} is {AWAKE_MODES[a.mode]}."
           + (" On battery it can sleep, and the phone can't reach it then." if a.mode == "charger" else ""))
 
 
@@ -414,10 +476,13 @@ def cmd_on(_):
         tmuxctl.style_all(True, CLICK)
         print("Bridge is already on.")
         return
+    if not env_value("TELEGRAM_BOT_TOKEN") and not env_value("AB_TRANSPORT"):
+        sys.exit("No Telegram bot token yet, so the bridge has nothing to connect to. Run: agentbridge setup")
     install_service()
     tmuxctl.style_all(service_state()[0] == "running", CLICK)
     sent = notify("🟢 Bridge is on. Your sessions are reachable again.")
-    print(f"Bridge ON: reachable from your phone, Mac {AWAKE_MODES[awake_mode()]}, starts at login."
+    machine = "PC" if sys.platform == "win32" else "Mac"
+    print(f"Bridge ON: reachable from your phone, {machine} {AWAKE_MODES[awake_mode()]}, starts at login."
           + ("" if sent else " (Could not message the phone.)"))
 
 
@@ -427,11 +492,12 @@ def cmd_off(_):
         print("Bridge is already off.")
         return
     board_off()
-    sent = notify("🔴 Bridge turned off at the Mac. Sessions keep running, but this chat can't reach them "
+    sent = notify(f"🔴 Bridge turned off at the {'PC' if sys.platform == 'win32' else 'Mac'}. Sessions keep running, but this chat can't reach them "
                   "until it is turned on again.")
     require_service().stop()  # stays off after a restart; releases keep-awake
     tmuxctl.style_all(False, CLICK)
-    print("Bridge OFF: phone can't reach sessions, Mac sleeps normally, stays off after restart."
+    machine = "PC" if sys.platform == "win32" else "Mac"
+    print(f"Bridge OFF: phone can't reach sessions, {machine} sleeps normally, stays off after restart."
           + ("" if sent else " (Could not message the phone.)") + "\nTurn it back on with: agb on")
 
 
@@ -440,7 +506,10 @@ def cmd_toggle(_):
     if not lock:
         print("A switch is already in progress.")
         return
-    (cmd_off if bridge_on() else cmd_on)(None)
+    try:
+        (cmd_off if bridge_on() else cmd_on)(None)
+    finally:
+        lock.close()
 
 
 def bridge_on():
@@ -469,12 +538,22 @@ def cmd_share(a):
 
 def switch_lock():
     """One bridge switch at a time, so a double-click cannot start two."""
-    import fcntl
     os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
-    lock = open(os.path.join(RUN_DIR, "toggle.lock"), "w")
+    lock = open(os.path.join(RUN_DIR, "toggle.lock"), "a+b")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        if sys.platform == "win32":
+            import msvcrt
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"0")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        lock.close()
         return None
     return lock
 
@@ -491,7 +570,10 @@ def cmd_click(a):
         return
     lock = switch_lock()
     if lock:
-        (cmd_on if a.range == "on" else cmd_off)(None)
+        try:
+            (cmd_on if a.range == "on" else cmd_off)(None)
+        finally:
+            lock.close()
 
 
 def cmd_pin(a):
@@ -600,20 +682,23 @@ def cmd_token(a):
     import getpass
     if a.clear:
         config.delete_token()
-        print("Bot token removed from the Keychain and config.")
+        store = "Windows Credential Manager" if sys.platform == "win32" else "Keychain"
+        print(f"Bot token removed from the {store} and config.")
         return
     token = getpass.getpass("Telegram bot token (from @BotFather; not shown while typing): ").strip()
     bot, where = save_token(token)
     if not bot:
         sys.exit("Telegram did not accept that token. Nothing was changed.")
-    print(f"Token for @{bot} saved in the {'macOS Keychain' if where == 'keychain' else 'config file'}."
+    print(f"Token for @{bot} saved in the {('Windows Credential Manager' if sys.platform == 'win32' else 'macOS Keychain') if where == 'keychain' else 'config file'}."
           " The bridge uses it from now on.")
 
 
 def cmd_status(_):
     state, pid = service_state()
     on = state == "running"
-    print(f"Bridge:    {'ON' if on else 'OFF'}" + (f" (pid {pid}; Mac {AWAKE_MODES[awake_mode()]})" if on else
+    machine = 'PC' if sys.platform == 'win32' else 'Mac'
+    pid_info = f"pid {pid}; " if pid else ""
+    print(f"Bridge:    {'ON' if on else 'OFF'}" + (f" ({pid_info}{machine} {AWAKE_MODES[awake_mode()]})" if on else
           ("" if state is None else f" ({state})")))
     bot = telegram("getMe") if env_value("TELEGRAM_BOT_TOKEN") else None
     print(f"Token:     {config.token_location() or 'not set (agentbridge token)'}")
@@ -672,7 +757,11 @@ def main():
     new.add_argument("dir")
     new.add_argument("--mode", choices=["manual", "auto"], default="manual")
     new.set_defaults(fn=cmd_new)
-    for name, fn in (("list", cmd_list), ("bridge", cmd_bridge), ("logs", cmd_logs),
+    bridge = sub.add_parser("bridge")
+    bridge.add_argument("--service-log", help=argparse.SUPPRESS)
+    bridge.add_argument("--keep-awake", choices=AWAKE_MODES, default="charger", help=argparse.SUPPRESS)
+    bridge.set_defaults(fn=cmd_bridge)
+    for name, fn in (("list", cmd_list), ("logs", cmd_logs),
                      ("on", cmd_on), ("off", cmd_off), ("toggle", cmd_toggle), ("status", cmd_status),
                      ("pair", cmd_pair), ("unpair", cmd_unpair)):
         sub.add_parser(name).set_defaults(fn=fn)
@@ -693,6 +782,9 @@ def main():
     mig.add_argument("--from", dest="old", required=True)
     mig.set_defaults(fn=lambda a: sys.exit(__import__("agentbridge.migrate", fromlist=["run"]).run(
         sys.modules[__name__], a.old)))
+    aliases = sub.add_parser("aliases", help="manage PowerShell profile aliases")
+    aliases.add_argument("--remove", action="store_true", required=True)
+    aliases.set_defaults(fn=lambda _: print("Removed AgentBridge profile block." if setup_wizard.remove_aliases(setup_wizard.rc_file()) else "No AgentBridge profile block found."))
     sub.add_parser("setup").set_defaults(fn=lambda _: sys.exit(setup_wizard.run(sys.modules[__name__])))
     tok = sub.add_parser("token")  # set (or --clear) the Telegram bot token
     tok.add_argument("--clear", action="store_true")

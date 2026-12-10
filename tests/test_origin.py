@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Block list only for turns started from the phone. Real hook.py, no bridge needed.
 Run: .venv/bin/python tests/test_origin.py"""
+import unittest.mock
 import json, os, subprocess, sys, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("AGENTBRIDGE_HOME", __import__("tempfile").mkdtemp(prefix="ab-home-"))  # never the real ~/.agentbridge
@@ -58,6 +59,25 @@ m = os.path.join(RUN, "remote", "a1"); d = json.load(open(m)); d["t"] -= 600; js
 check("agy: same phone prompt still running 10 min later -> still blocked", denied(agy("rm -rf build", "clean up please")))
 check("agy: a different prompt typed at the Mac -> allowed", agy("rm -rf build", "something else") == "")
 
+print("--- hook input is UTF-8 even when the console code page is not (Windows cp1252)")
+import http.server, threading
+GOT = []
+class Catch(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        GOT.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), Catch); threading.Thread(target=srv.serve_forever, daemon=True).start()
+open(os.path.join(RUN, "hook_token"), "w").write("t")
+text = "1.3\u20131.5 \u00b0C and CO\u2082"
+env = {**os.environ, "AB_AGENT": "claude", "AGENTBRIDGE_SESSION": "u1", "AB_PROJECT": "/x", "AB_RUN_DIR": RUN,
+       "AB_HOOK_PORT": str(srv.server_address[1]), "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+subprocess.run([ROOT + "/.venv/bin/agentbridge-hook"], env=env, timeout=20, capture_output=True,
+               input=json.dumps({"hook_event_name": "Stop", "last_assistant_message": text}, ensure_ascii=False).encode("utf-8"))
+srv.shutdown()
+sent = json.dumps(GOT, ensure_ascii=False)
+check("Stop reply with \u2013 \u00b0 \u2082 reaches the bridge intact", text in sent, sent)
+
 print("--- agy started by a bridged claude / codex (it inherits AB_AGENT)")
 def nested(cmd, parent="claude"):
     return hook({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
@@ -73,6 +93,10 @@ for cmd in ("env -u AGENTBRIDGE_SESSION -u AB_AGENT agy -p x", "unset AGENTBRIDG
     check(f"phone turn cannot switch the hooks off: {cmd[:30]}", policy.check("Bash", {"command": cmd}, "/Users/x/proj"))
 for cmd in ("env | sort", "sort -u names.txt", "echo $AB_AGENT"):
     check(f"still allowed: {cmd}", not policy.check("Bash", {"command": cmd}, "/Users/x/proj"))
+
+for cmd in ("$env:AGENTBRIDGE_SESSION=''; agy -p x", r"Remove-Item Env:\AB_AGENT; agy -p x", "set AGENTBRIDGE_SESSION= && agy -p x"):
+    with unittest.mock.patch.object(policy.sys, "platform", "win32"):
+        check(f"Windows phone turn cannot switch the hooks off: {cmd[:30]}", policy.check("PowerShell", {"command": cmd}, "C:\\proj"))
 
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)

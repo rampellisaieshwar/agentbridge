@@ -16,9 +16,11 @@ import html
 import json
 import logging
 import os
+import sys
 import re
 import secrets
 import sqlite3
+import subprocess
 import time
 
 import httpx
@@ -27,6 +29,7 @@ from .httpserver import App, HTTPException, JSONResponse, PlainTextResponse, Req
 from . import config, policy
 from .drivers import terminal as tmuxctl
 
+MACHINE = "PC" if sys.platform == "win32" else "Mac"  # what phone messages call this computer
 log = logging.getLogger("agentbridge")
 config.load_env()
 APP_SECRET = os.environ.get("WHATSAPP_APP_SECRET", "")
@@ -207,8 +210,8 @@ def say_doc(filename, text, caption):
 
 
 def describe(tool, tool_input):
-    if tool == "Bash":
-        return tool_input.get("command", "")
+    if tool_input.get("command"):  # Bash, PowerShell, ...: show the command, not the raw JSON
+        return tool_input["command"]
     return tool_input.get("file_path") or tool_input.get("notebook_path") or json.dumps(tool_input)
 
 
@@ -226,7 +229,7 @@ def whatsapp_payload(body):
 
 
 async def send_whatsapp(client, row):
-    text = row["body"] if row["kind"] != "doc" else f"{row['caption']}: too long for WhatsApp, see the Mac."
+    text = row["body"] if row["kind"] != "doc" else f"{row['caption']}: too long for the chat, see the {MACHINE}."
     r = await client.post(f"{GRAPH_BASE}/{WA_PHONE_ID}/messages", json=whatsapp_payload(text),
                           headers={"Authorization": f"Bearer {WA_TOKEN}"})
     return r, None
@@ -396,7 +399,7 @@ async def await_decision(request, session, approval_id, future, started, what):
                 return future.result()
             if await request.is_disconnected():
                 if close_approval(approval_id, "closed"):
-                    say(f"[{session}] {what} {approval_id} closed at the Mac.")
+                    say(f"[{session}] {what} {approval_id} closed at the {MACHINE}.")
                 return None
             if tmuxctl.is_private(session):
                 if close_approval(approval_id, "closed"):
@@ -405,7 +408,7 @@ async def await_decision(request, session, approval_id, future, started, what):
             if time.time() >= started + APPROVAL_TTL:
                 if close_approval(approval_id, "expired"):
                     say(f"[{session}] {what} {approval_id} expired. Nothing was decided; "
-                        "it is still waiting at the Mac.")
+                        f"it is still waiting at the {MACHINE}.")
                 return None
     finally:
         WAITERS.pop(approval_id, None)
@@ -474,7 +477,7 @@ def record_answer(quiz_id, answer):
 async def wait_for_answers(request, session, tool_input):
     questions = tool_input.get("questions") or []
     if not questions or TRANSPORT != "telegram":
-        say(f"[{session}] Claude has a question. Answer it at the Mac.")
+        say(f"[{session}] Claude has a question. Answer it at the {MACHINE}.")
         return None
     quiz_id, future, started = new_approval(session, "AskUserQuestion", tool_input)
     QUIZZES[quiz_id] = {"session": session, "questions": questions, "answers": {}, "current": 0, "picked": set()}
@@ -529,7 +532,7 @@ async def agy_check(name):
     if current:  # prompt gone (answered at the Mac) or replaced by another one
         AGY_OPEN.pop(name, None)
         if close_approval(current[0], "terminal"):
-            note(f"[{name}] Approval {current[0]} was answered at the Mac.")
+            note(f"[{name}] Approval {current[0]} was answered at the {MACHINE}.")
         waiter = WAITERS.get(current[0])
         if waiter and not waiter[0].done():
             waiter[0].set_result(None)
@@ -560,7 +563,7 @@ async def agy_act(name, approval_id, future, started, command):
             if time.time() >= started + APPROVAL_TTL:
                 if close_approval(approval_id, "expired"):
                     say(f"[{name}] Approval {approval_id} expired. Nothing was decided; "
-                        "it is still waiting at the Mac.")
+                        f"it is still waiting at the {MACHINE}.")
                 return
         decision = future.result()
         if decision not in ("allow", "deny"):
@@ -607,7 +610,7 @@ def settle_at_terminal(session, payload):
             if waiter and not waiter[0].done():
                 waiter[0].set_result(None)
             what = "Question" if row["tool"] == "AskUserQuestion" else "Approval"
-            note(f"[{session}] {what} {row['id']} was answered at the Mac.")
+            note(f"[{session}] {what} {row['id']} was answered at the {MACHINE}.")
 
 
 # ---- hook port --------------------------------------------------------------
@@ -622,9 +625,7 @@ async def deliver_queued(session):
     row = DB.execute("select * from queued where session=? order by id limit 1", (session,)).fetchone()
     if row:
         DB.execute("delete from queued where id=?", (row["id"],))
-        policy.mark_remote(RUN_DIR, session, row["body"])
-        await asyncio.to_thread(tmuxctl.send_text, session, row["body"])
-        note(f"[{session}] Delivered queued message.")
+        await send_prompt(session, row["body"], "Delivered queued message.")
 
 
 @hook_app.post("/hook")
@@ -662,7 +663,7 @@ async def hook(request: Request):
     elif event == "Blocked":
         what = describe(payload.get("tool_name", ""), payload.get("tool_input") or {})
         say(f"[{session}] Blocked ({payload.get('reason')}):\n{tail(what, 400)}\n"
-            "This can only be done at the Mac.")
+            f"This can only be done at the {MACHINE}.")
     elif event == "Notification":
         if payload.get("notification_type") not in ("permission_prompt", "idle_prompt") and watching(session):
             say(f"[{session}] {payload.get('message', 'Waiting for you.')}")
@@ -745,9 +746,9 @@ def unlock_command(command, rest):
         closed = [t for t in targets if relock(t)]
         return "🔒 Locked " + ", ".join(closed) + "." if closed else "Nothing was unlocked."
     if not os.path.exists(policy.pin_path(RUN_DIR)):
-        return "No PIN is set. Set one at the Mac first: agb pin"
+        return f"No PIN is set. Set one at the {MACHINE} first: agb pin"
     if kv_get("pin_disabled") == "1":
-        return "Unlock is switched off after too many wrong PINs. Run  agb pin  at the Mac to turn it back on."
+        return f"Unlock is switched off after too many wrong PINs. Run  agb pin  at the {MACHINE} to turn it back on."
     if time.time() < float(kv_get("pin_paused_until", "0") or 0):
         return "Too many wrong PINs: unlock is paused for a while. Try again later."
     target = words[0] if words and not words[0].isdigit() else active_session()
@@ -793,7 +794,7 @@ async def take_pin(client, message, text):
         kv_set("pin_fails", fails)
         if fails >= 2 * PIN_TRIES:
             kv_set("pin_disabled", "1")
-            say("Wrong PIN. Unlock is now switched off. Run  agb pin  at the Mac to turn it back on.")
+            say(f"Wrong PIN. Unlock is now switched off. Run  agb pin  at the {MACHINE} to turn it back on.")
         elif fails % PIN_TRIES == 0:
             kv_set("pin_paused_until", time.time() + PIN_PAUSE)
             say(f"Wrong PIN ({fails}). Unlock is paused for {PIN_PAUSE // 60} min.")
@@ -931,13 +932,34 @@ def clean_text(text):
     return re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
 
 
+def warn_send(session, state, reason):
+    try:
+        capture = "" if state == "gone" else tmuxctl.capture(session, 8)
+        lines = capture.rstrip().splitlines()[-8:]
+        screen = redact("\n".join(lines))[-1200:]
+    except (OSError, subprocess.SubprocessError):
+        screen = "(capture unavailable)"
+    log.warning("Prompt send failed session=%s state=%s reason=%s screen=%r",
+                session, state, reason, screen)
+
+
 async def deliver(session, text):
     state = tmuxctl.state(session)
     if state != "idle":
+        warn_send(session, state, REFUSE[state])
         return say(f"[{session}] {REFUSE[state]}")
-    policy.mark_remote(RUN_DIR, session, text)  # this turn comes from the phone: block list on
-    await asyncio.to_thread(tmuxctl.send_text, session, text)
-    note(f"[{session}] Sent.")
+    return await send_prompt(session, text, "Sent.")
+
+
+async def send_prompt(session, text, confirmation):
+    try:
+        policy.mark_remote(RUN_DIR, session, text)  # block list on for a phone turn
+        await asyncio.to_thread(tmuxctl.send_text, session, text)
+    except (OSError, subprocess.SubprocessError) as exc:
+        warn_send(session, "idle", f"terminal send failed ({type(exc).__name__})")
+        return say(f"[{session}] Could not confirm the send. Check the session before retrying.")
+    note(f"[{session}] {confirmation}")
+    return True
 
 
 async def handle_text(text, target=None):
@@ -963,7 +985,7 @@ async def handle_text(text, target=None):
         buttons = [([{"text": f"Use {n}", "callback_data": f"u:{n}"}] if n != active else []) +
                    [{"text": ("🔕 Unwatch " if watching(n) else "👁 Watch ") + n,
                      "callback_data": ("x:" if watching(n) else "w:") + n}] for n in live]
-        return say("\n".join(lines) or "No sessions. Start one at the Mac with: agb new <name> <dir>",
+        return say("\n".join(lines) or f"No sessions. Start one at the {MACHINE} with: agb new <name> <dir>",
                    buttons=buttons or None)
     if command == "/board":
         kv_set("board_text", "")
@@ -984,10 +1006,13 @@ async def handle_text(text, target=None):
 
     if target:
         if target not in tmuxctl.shared_names():
+            warn_send(target, "gone", "target unavailable")
             return say(f"[{target}] Session is gone, nothing was sent.")
         kv_set("active", target)  # follow-ups without a reply go to the same session
     session = target or active_session()
     if not session:
+        if not command.startswith("/") or command == "/queue":
+            warn_send(None, "gone", "no active session")
         return say(NO_SESSION)
     if command == "/status":
         row = DB.execute("select * from sessions where name=?", (session,)).fetchone()
@@ -1018,6 +1043,7 @@ async def handle_text(text, target=None):
         return say("Nothing to send.")
     # In Claude's input box these prefixes change what the line means: "!" runs a shell command.
     if body[0] in "!&#":
+        warn_send(session, tmuxctl.state(session), "unsafe prompt prefix")
         return say(f"Refused: a message starting with {body[0]} could run outside Claude's prompt.")
     if command == "/queue" and tmuxctl.state(session) != "idle":
         DB.execute("insert into queued(session, body) values(?,?)", (session, body))
@@ -1081,16 +1107,16 @@ async def try_pair(client, chat, text):
     m = re.fullmatch(r"/pair(?:@\w+)?\s+(\d{6})", text.strip())
     if not m:
         await tg_call(client, "sendMessage", chat_id=chat_id,
-                      text="This bot is not paired. Send /pair <code>. The code is on the Mac: run  agb pair")
+                      text=f"This bot is not paired. Send /pair <code>. The code is on the {MACHINE}: run  agb pair")
         return
     if not PAIR["code"] and PAIR["fails"] < PAIR_TRIES:
         new_pair_code()  # unpaired while running (agb unpair): the code is now in the Mac's log
         await tg_call(client, "sendMessage", chat_id=chat_id,
-                      text="A new code was made. On the Mac run  agb pair  and send /pair <code>.")
+                      text=f"A new code was made. On the {MACHINE} run  agb pair  and send /pair <code>.")
         return
     if PAIR["fails"] >= PAIR_TRIES or not PAIR["code"]:
         await tg_call(client, "sendMessage", chat_id=chat_id,
-                      text="Pairing is locked after too many wrong codes. Restart the bridge at the Mac.")
+                      text=f"Pairing is locked after too many wrong codes. Restart the bridge at the {MACHINE}.")
         return
     if not hmac.compare_digest(m[1], PAIR["code"]):
         PAIR["fails"] += 1
@@ -1280,11 +1306,14 @@ async def send_attachments(text, target):
         return say("The attached files expired (10 min). Send them again.")
     ask = clean_text(text) or "I sent you this from my phone. Look at it and tell me what you see."
     if ask[0] in "!&#":  # same rule as typed text: "!" would run a shell command in the input box
+        state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
+        warn_send(session, state, "unsafe attachment prompt prefix")
         return say(f"Refused: a message starting with {ask[0]} could run outside the agent's prompt.")
     # One line: a line break typed into the agent's input box would submit the message early.
     prompt = f"{ask} (Attached from my phone, open with your file tools: {' '.join(paths)})"
     state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
     if state != "idle":
+        warn_send(session, state, REFUSE[state])
         return say(f"[{session}] {REFUSE[state]} Your files stay attached: /send when it is free.")
     ATTACH.clear()
     await deliver(session, prompt)
@@ -1330,7 +1359,7 @@ def transcribe(conf, audio):
 async def take_voice(client, message, target):
     conf = voice_conf()
     if not conf:
-        return say("🎙 Voice notes are off on this Mac. To turn them on, run  agb voice-setup  at the Mac "
+        return say(f"🎙 Voice notes are off on this {MACHINE}. To turn them on, run  agb voice-setup  at the {MACHINE} "
                    "(installs speech-to-text, about 500 MB).")
     info = message.get("voice") or message.get("audio")
     if (info.get("duration") or 0) > VOICE_MAX_SECONDS:
@@ -1363,13 +1392,17 @@ async def voice_tap(voice_id, choice):
     session, text = entry["session"], clean_text(entry["text"])
     if text[:1] in tuple("!&#"):
         VOICES.pop(voice_id, None)
+        state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
+        warn_send(session, state, "unsafe voice prompt prefix")
         return "Refused: it starts with a character that could run outside the agent.", "refused"
     state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
     if state != "idle":
+        warn_send(session, state, REFUSE[state])
         return f"{session} is {state}. Tap Send again when it is free.", None
     VOICES.pop(voice_id, None)
-    await deliver(session, text)
-    return "Sent.", "sent"
+    if await deliver(session, text):
+        return "Sent.", "sent"
+    return "Send unconfirmed. Check the session.", "unconfirmed"
 
 
 async def handle_tg_update(client, update):
@@ -1447,7 +1480,7 @@ async def telegram_loop():
             if STALE["count"]:
                 n, STALE["count"] = STALE["count"], 0
                 say(f"Ignored {n} message{'s' if n > 1 else ''} older than 5 minutes (sent while the bridge "
-                    "was off or the Mac was asleep). Send again if you still want it.")
+                    f"was off or the {MACHINE} was asleep). Send again if you still want it.")
 
 
 # ---- public port ------------------------------------------------------------

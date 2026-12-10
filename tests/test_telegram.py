@@ -353,7 +353,8 @@ def arrives(marker, secs=2.5):
     return False
 turn("local")
 stop_wm("QUIET-1"); check("quiet by default: a Mac-started reply is not sent", not arrives("QUIET-1"))
-check("/watching says quiet", say_and_expect("/watching", "Watching nothing"))
+check("/list offers a Watch button", say_and_expect("/list", "w:wm"))
+check("/list leaves watch mode quiet", say_and_expect("/watching", "Watching nothing"))
 check("/watch wm", say_and_expect("/watch wm", "Watching wm"))
 stop_wm("LOUD-1"); check("watched session: reply sent", arrives("LOUD-1", 5))
 m = say_and_expect("/list", "x:wm")

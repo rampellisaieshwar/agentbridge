@@ -32,6 +32,17 @@ pipx install agentbridge-tg
 agentbridge setup
 ```
 
+## Windows (preview)
+
+On 64-bit Windows, install Python 3.10+, pipx, and at least one supported agent CLI on your PATH. Then run in PowerShell:
+
+```powershell
+pipx install agentbridge-tg
+agentbridge setup
+```
+
+The Windows wheel includes `abhost.exe`; users do not need Rust. Setup stores the bot token in Windows Credential Manager when available, installs a Task Scheduler task, and guides Telegram pairing. Use `agb claude` or `agb codex` to start a session and Ctrl+] to detach. The bottom bar works as on the Mac: click ON, OFF or private. Because the bar takes the mouse, hold Shift while dragging to use the terminal's own selection; `AGENTBRIDGE_BAR=0` hides the bar. Bridged Codex sessions may show a warning that a command-line configuration override requires embedded mode: AgentBridge passes its hooks to Codex with `-c` so that only bridged sessions get them. The warning is harmless. Windows support is a preview, tested on Windows 11; see [the hand-test checklist](windows/HANDTEST.md).
+
 ## What setup does
 
 `agentbridge setup` is an interactive wizard (safe to re-run; completed steps are detected and confirmed):
@@ -146,7 +157,7 @@ If you installed with pipx, use `pipx uninstall agentbridge-tg` instead of `brew
 - **Hook flow**: `PreToolUse` enforces the remote block list locally before any tool runs; `PermissionRequest` and lifecycle hooks (`Stop`, `PostToolUse`, `Notification`, etc.) post to `/hook`.
 - **Terminal driver** (`agentbridge/drivers/tmux.py`): wraps `tmux` (`ab-<name>` sessions) to launch/attach/kill sessions, read terminal state and modes, type prompts, handle `agy` prompts, and render the clickable status bar.
 - **Service driver** (`agentbridge/drivers/launchd.py`): manages the macOS `launchd` user agent (`com.agentbridge.bridge`) running under `caffeinate -s` by default (`-i` with `agb awake always`, none with `never`).
-- **Platform support**: macOS only for now; Linux (`systemd --user` service driver) and Windows (ConPTY terminal + Task Scheduler service drivers) are not supported yet.
+- **Platform support**: macOS and Windows (preview); Linux is not supported.
 
 ## License
 

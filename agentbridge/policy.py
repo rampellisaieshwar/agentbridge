@@ -3,11 +3,15 @@ mode and even when the bridge is down. Command matching is best effort: it stops
 ordinary dangerous commands, not code written to get around it."""
 import os
 import re
+import ntpath
+import sys
+
+from . import config
 
 _PKG = os.path.dirname(os.path.realpath(__file__))
 # A source checkout (pyproject.toml next to the package) is protected as a whole.
 ROOT = os.path.dirname(_PKG) if os.path.exists(os.path.join(os.path.dirname(_PKG), "pyproject.toml")) else _PKG
-DATA = os.path.realpath(os.path.expanduser(os.environ.get("AGENTBRIDGE_HOME", "~/.agentbridge")))
+DATA = os.path.realpath(config.HOME)
 ROOTS = (ROOT, DATA)  # the bridge's code and its data (PIN, tokens, turn markers) are off limits
 
 CREDS = (r"(\.env\b(?!\.example)|\.ssh/|\.aws/|\.gnupg/|\.netrc\b|\.npmrc\b|\.pypirc\b"
@@ -38,6 +42,53 @@ BASH_RULES = [
     (SELF, "bridge or Claude settings"),
 ]
 
+# These supplement the existing Unix rules only on Windows.
+WINDOWS_RULES = [
+    # $env:AB_AGENT=..., Remove-Item Env:\AGENTBRIDGE_SESSION: switching the hooks off
+    (r"\benv:\\?(AGENTBRIDGE_|AB_)|\bset\s+\"?(AGENTBRIDGE_|AB_)\w+=", "permission bypass"),
+    (r"\bremove-item\b[^\n|;&]*(?:-recurse|-force)\b", "recursive delete"),
+    (r"\b(?:rm|ri|del|erase|rd|rmdir)\b[^\n|;&]*\s-(?:[a-z]*r[a-z]*|recurse)\b", "recursive delete"),
+    (r"\b(?:rd|rmdir|del|erase)\b[^\n|;&]*\s/s(?:\s|$)", "recursive delete"),
+    (r"(?:^|[;&|])\s*(?:format(?:\.com)?|diskpart(?:\.exe)?)(?:\s|$)", "disk write"),
+    (r"\breg(?:\.exe)?\s+(?:add|delete)\b|\bset-executionpolicy\b|\b(?:icacls|takeown|bcdedit)(?:\.exe)?\b", "system change"),
+    (r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(?:iex|invoke-expression)\b", "pipe to shell"),
+]
+WINDOWS_CREDS = CREDS.replace("/", r"[\\/]")
+WIN_PREFIX = r"(?:[A-Za-z]:[\\/]|\\\\|%[A-Za-z_][A-Za-z0-9_]*%[\\/])"
+WIN_DEST = (r'(?P<double>"' + WIN_PREFIX + r'[^"\r\n]*")|'
+            r"(?P<single>'" + WIN_PREFIX + r"[^'\r\n]*')|"
+            r"(?P<bare>" + WIN_PREFIX + r"[^\s\"'|;>]*)")
+
+
+def _windows_path(raw, base):
+    # Expand Windows environment variables even when the tests run on another OS.
+    raw = re.sub(r"%([^%]+)%", lambda m: next((v for k, v in os.environ.items() if k.lower() == m[1].lower()), m[0]), raw)
+    return ntpath.normcase(ntpath.normpath(ntpath.join(base, raw)))
+
+
+def _windows_inside(path, base):
+    try:
+        return ntpath.commonpath([path, base]) == base
+    except ValueError:
+        return False
+
+
+def _windows_write_reason(raw, project, scratch):
+    path = _windows_path(raw, project)
+    if re.search(WINDOWS_CREDS, path, re.I):
+        return "credential file"
+    if re.search(SELF.replace("/", r"[\\/]"), path, re.I):
+        return "bridge or Claude settings"
+    roots = [_windows_path(root, project) for root in ROOTS]
+    project_path = _windows_path(project, project)
+    if any(_windows_inside(path, root) and not _windows_inside(project_path, root) for root in roots):
+        return "touches AgentBridge itself"
+    allowed = [project_path] + ([_windows_path(scratch, project)] if scratch else [])
+    if not any(_windows_inside(path, root) for root in allowed):
+        return "write outside the project"
+    return None
+
+
 PATH_KEYS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
              "NotebookEdit": "notebook_path", "Read": "file_path"}
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
@@ -63,17 +114,30 @@ def _patch_paths(tool_input):
 
 def check(tool, tool_input, project, scratch=""):
     """Return a reason string to block, or None to let normal permissions decide."""
-    if tool != "Bash":
+    shell_tool = tool == "Bash" or (sys.platform == "win32" and tool == "PowerShell")
+    if not shell_tool:
         for raw in _patch_paths(tool_input):
             reason = check("Write", {"file_path": raw}, project, scratch)
             if reason:
                 return reason
-    if tool == "Bash":
+    if shell_tool:
         command = tool_input.get("command", "")
         if isinstance(command, list):
             command = " ".join(map(str, command))
         if any(root in command for root in ROOTS) or "~/.agentbridge" in command or ".agentbridge/" in command:
             return "touches AgentBridge itself"
+        if sys.platform == "win32":
+            for pattern, reason in WINDOWS_RULES:
+                if re.search(pattern, command, re.I):
+                    return reason
+            if re.search(WINDOWS_CREDS, command, re.I):
+                return "credential file"
+            # Inspect destination paths in ordinary shell redirections and write commands.
+            for match in re.finditer(r"(?:>{1,2}\s*|\b(?:set-content|add-content|out-file|new-item|copy-item|move-item)\b[^\n|;&]*?)(?:" + WIN_DEST + r")", command, re.I):
+                destination = match.group("double") or match.group("single") or match.group("bare")
+                reason = _windows_write_reason(destination.strip("\"'"), project, scratch)
+                if reason:
+                    return reason
         for pattern, reason in BASH_RULES:
             if re.search(pattern, command):
                 return reason
@@ -83,6 +147,12 @@ def check(tool, tool_input, project, scratch=""):
     if not key:
         return None
     raw = tool_input.get(key, "")
+    if sys.platform == "win32":
+        if re.search(WINDOWS_CREDS, raw, re.I):
+            return "credential file"
+        if tool in WRITE_TOOLS:
+            return _windows_write_reason(raw, project, scratch)
+        return None
     path = os.path.realpath(os.path.join(project, os.path.expanduser(raw)))
     if re.search(CREDS, path):
         return "credential file"

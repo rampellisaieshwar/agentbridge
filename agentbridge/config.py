@@ -17,7 +17,14 @@ import subprocess
 import sys
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
-HOME = os.path.expanduser(os.environ.get("AGENTBRIDGE_HOME", "~/.agentbridge"))
+def _default_home():
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("LOCALAPPDATA") or
+                            os.path.expanduser("~/AppData/Local"), "agentbridge")
+    return os.path.expanduser("~/.agentbridge")
+
+
+HOME = os.path.expanduser(os.environ.get("AGENTBRIDGE_HOME", _default_home()))
 CONFIG_FILE = os.path.join(HOME, "config.env")
 RUN_DIR = os.environ.get("AB_RUN_DIR") or os.path.join(HOME, "run")
 DB_PATH = os.environ.get("AB_DB") or os.path.join(HOME, "agentbridge.db")
@@ -77,6 +84,12 @@ def _keychain_available():
 
 
 def get_keychain_token():
+    if sys.platform == "win32":
+        from agentbridge import wincred
+        try:
+            return wincred.read(KEYCHAIN_SERVICE)
+        except (OSError, AttributeError, UnicodeError):
+            return ""
     if not _keychain_available():
         return ""
     r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
@@ -92,12 +105,21 @@ def get_token():
 
 def token_location():
     if get_keychain_token():
-        return "macOS Keychain"
+        return "Windows Credential Manager" if sys.platform == "win32" else "macOS Keychain"
     return "config.env" if read_config().get("TELEGRAM_BOT_TOKEN") else None
 
 
 def set_token(token):
     """Store the token in the Keychain (never in a file) when possible. Returns where it went."""
+    if sys.platform == "win32":
+        from agentbridge import wincred
+        try:
+            if wincred.write(token, KEYCHAIN_SERVICE) and wincred.read(KEYCHAIN_SERVICE) == token:
+                write_config({"TELEGRAM_BOT_TOKEN": None})
+                return "keychain"
+        except (OSError, AttributeError, UnicodeError) as exc:
+            raise RuntimeError("Windows Credential Manager could not store the token") from exc
+        raise RuntimeError("Windows Credential Manager could not verify the stored token")
     if _keychain_available() and re.fullmatch(r"[A-Za-z0-9:_-]{20,100}", token):
         # `security -i` reads the command from stdin, so the token never appears in the process
         # list (`ps`), as it would as a normal argument. -U updates an existing item.
@@ -112,6 +134,12 @@ def set_token(token):
 
 
 def delete_token():
+    if sys.platform == "win32":
+        from agentbridge import wincred
+        try:
+            wincred.delete(KEYCHAIN_SERVICE)
+        except (OSError, AttributeError):
+            pass
     if _keychain_available():
         subprocess.run(["/usr/bin/security", "delete-generic-password", "-s", KEYCHAIN_SERVICE,
                         "-a", KEYCHAIN_ACCOUNT], capture_output=True)

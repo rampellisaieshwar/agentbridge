@@ -112,8 +112,11 @@ def pre_tool(session, payload, agy=False):
             return
     except Exception:
         pass
-    deny_tool(f"Blocked by AgentBridge remote policy: {reason}. Do not retry or work around "
-              "this. Tell the user it needs to be done at the Mac.", agy)
+    machine = "PC" if sys.platform == "win32" else "Mac"
+    deny_tool(f"Blocked by AgentBridge remote policy: {reason}. This request came from the user's "
+              f"phone. Do not retry or work around it now; tell the user to do it at the {machine}. "
+              f"This block applies only to phone requests: if the user later asks again by typing "
+              f"at the {machine} itself, it is allowed.", agy)
     try:
         post({"session": session, "event": "Blocked", "payload": {
             "reason": reason, "tool_name": payload.get("tool_name"),
@@ -132,7 +135,7 @@ def permission(session, payload):
     elif decision == "allow":
         result = {"behavior": "allow"}
     elif decision == "deny":
-        result = {"behavior": "deny", "message": answer.get("message", "Denied from WhatsApp.")}
+        result = {"behavior": "deny", "message": answer.get("message", "Denied from the phone.")}
     else:
         return
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
@@ -144,7 +147,7 @@ def main():
     if not session:
         return
     try:
-        payload = json.load(sys.stdin)
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))  # Claude sends UTF-8; Windows' default is cp1252
     except ValueError:
         return
     # agy is told by what it sends (camelCase), not by AB_AGENT: an agy started by a bridged Claude

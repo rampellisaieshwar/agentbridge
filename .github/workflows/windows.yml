@@ -1,0 +1,147 @@
+name: Windows host
+
+on:
+  push:
+    branches: [windows]
+
+jobs:
+  abhost:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: windows/abhost
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy -- -D warnings
+      - name: Build diagnostic host
+        if: runner.os == 'Windows'
+        run: cargo build
+      - name: Diagnose Windows PTY output
+        continue-on-error: true
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:ABHOST_DIR = Join-Path $env:RUNNER_TEMP 'abhost-diagnostic'
+          New-Item -ItemType Directory -Force $env:ABHOST_DIR | Out-Null
+          $env:ABHOST_DEBUG = Join-Path $env:ABHOST_DIR 'debug.log'
+          $exe = Join-Path (Get-Location) 'target/debug/abhost.exe'
+          try {
+            $cmd = Start-Process $exe -PassThru -ArgumentList @('start', '--name', 'diag-cmd', '--cols', '80', '--rows', '24', '--', 'cmd', '/c', '"echo hello & ping -n 3 127.0.0.1"')
+            $ps = Start-Process $exe -PassThru -ArgumentList @('start', '--name', 'diag-ps', '--cols', '80', '--rows', '24', '--', 'powershell', '-NoProfile', '-Command', '"Write-Output hi; Start-Sleep 3"')
+            Start-Sleep -Seconds 2
+            & $exe capture --name diag-cmd
+            & $exe capture --name diag-ps
+            Start-Sleep -Seconds 6
+            & $exe capture --name diag-cmd
+            & $exe capture --name diag-ps
+          } finally {
+            if (Test-Path $env:ABHOST_DEBUG) { Get-Content $env:ABHOST_DEBUG } else { Write-Host 'Debug file missing' }
+            if ($cmd -and !$cmd.HasExited) { Stop-Process -Id $cmd.Id -Force }
+            if ($ps -and !$ps.HasExited) { Stop-Process -Id $ps.Id -Force }
+          }
+      - run: cargo test
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: abhost-windows
+          path: windows/abhost/target/release/abhost.exe
+
+  python-drivers:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pip install -e .
+      - run: cargo build --manifest-path windows/abhost/Cargo.toml
+      - name: Ensure tmux is available for the end-to-end test
+        if: runner.os == 'macOS'
+        run: command -v tmux || brew install tmux
+      - name: Test drivers and Telegram bridge end to end
+        shell: bash
+        env:
+          ABHOST_BIN: ${{ github.workspace }}/windows/abhost/target/debug/abhost${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          python -m unittest discover -v -s tests -p 'test_win*.py'
+          if [ "$RUNNER_OS" = Windows ]; then
+            python tests/test_policy.py WindowsPolicyTests
+          else
+            python tests/test_policy.py
+          fi
+
+  wheel-install:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked --manifest-path windows/abhost/Cargo.toml
+      - run: python -m pip install build
+      - name: Build and test installed Windows wheel
+        shell: pwsh
+        run: |
+          $env:ABHOST_PACKAGE_EXE = "$PWD/windows/abhost/target/release/abhost.exe"
+          python -m build --wheel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m venv "$env:RUNNER_TEMP/wheel-test"
+          $scripts = "$env:RUNNER_TEMP/wheel-test/Scripts"
+          & "$scripts/python.exe" -m pip install (Get-ChildItem dist/*win_amd64.whl).FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & "$scripts/agentbridge.exe" --help
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & "$scripts/agb.exe" --help
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (!(Test-Path "$scripts/agentbridge-hook.exe")) { throw 'Missing hook shim' }
+            & "$scripts/python.exe" -c "import os; from agentbridge.drivers.winhost import _binary; p = _binary(); print(p); assert os.path.isfile(p); assert os.path.basename(p) == 'abhost.exe'"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          Remove-Item Env:ABHOST_PACKAGE_EXE
+          python -m build --wheel --outdir "$env:RUNNER_TEMP/pure-wheel"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pure = (Get-ChildItem "$env:RUNNER_TEMP/pure-wheel/*-none-any.whl").FullName
+          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert not any(p.endswith('/abhost.exe') for p in z.namelist())" $pure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentbridge-windows-wheel
+          path: dist/*win_amd64.whl
+
+  real-agents:
+    runs-on: windows-latest
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+      - name: Install Claude Code and Codex
+        run: npm install -g @anthropic-ai/claude-code @openai/codex
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build debug abhost
+        run: cargo build --locked --manifest-path windows/abhost/Cargo.toml
+      - run: python -m pip install -e .
+      - name: Check real agent screens in abhost
+        env:
+          ABHOST_BIN: ${{ github.workspace }}/windows/abhost/target/debug/abhost.exe
+          PYTHONIOENCODING: utf-8
+        run: python -u tests/ci_real_agents.py

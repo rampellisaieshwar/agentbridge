@@ -1,6 +1,5 @@
 """tmux operations shared by the `ab` command and the bridge."""
 import os
-import re
 import shutil
 import subprocess
 import time
@@ -8,7 +7,7 @@ import time
 PREFIX = "ab-"
 MODE_TEXT = {"auto": "auto mode on", "manual": "manual mode on",
              "acceptEdits": "accept edits on", "plan": "plan mode on"}
-RULE = re.compile(r"^[─━╌]{10,}")
+from .screen import AGENTS, _lines, _input_box, _codex_input, screen_state
 
 
 # Full path: a bar click runs ab with tmux's own environment, whose PATH may lack Homebrew.
@@ -44,23 +43,6 @@ def capture(name, lines=0):
     return tmux(*args).stdout
 
 
-def _lines(text):
-    return [l.strip() for l in text.splitlines() if l.strip()]
-
-
-# Per agent: the process name tmux reports, the busy marker, the input-box prompt character,
-# and text that means "waiting on the user". Observed on claude 2.1.332, codex 0.172, agy 1.5.16.
-AGENTS = {
-    "claude": {"process": ("claude",), "busy": "esc to interrupt", "prompt_char": "❯",
-               "waiting": ("do you want to proceed", "esc to cancel")},
-    "codex": {"process": ("codex",), "busy": "esc to interrupt", "prompt_char": "›",
-              "waiting": ("hooks need review", "would you like", "allow command", "approve")},
-    "agy": {"process": ("agy",), "busy": "esc to cancel", "prompt_char": ">",
-            # its permission prompt keeps the busy footer, so these are checked before "busy".
-            # (avoid the word "approve": the idle placeholder says "auto-approved")
-            "waiting": ("do you trust", "requesting permission for", "run this command?")},
-}
-
 
 def agent(name):
     """Which agent CLI the session runs (tmux option @ab_agent, default claude)."""
@@ -72,22 +54,6 @@ def agent(name):
 def set_agent(name, agent_name):
     tmux("set-option", "-t", pane(name), "@ab_agent", agent_name)
 
-
-def _input_box(lines, prompt_char="❯"):
-    """Number of lines in a ruled input box (claude, agy), or 0 if it is not on screen."""
-    rules = [i for i, l in enumerate(lines) if RULE.match(l)][-2:]
-    if len(rules) < 2 or len(lines) - rules[1] > 3:
-        return 0
-    first, second = rules
-    return second - first - 1 if lines[first + 1].startswith(prompt_char) else 0
-
-
-def _codex_input(lines):
-    """Codex has no ruled box: its input line starts with › just above the footer."""
-    tail = lines[-6:]
-    if not any("? for shortcuts" in l.lower() for l in tail[-2:]):
-        return 0
-    return 1 if any(l.startswith("›") for l in tail) else 0
 
 
 def input_lines(name, lines=None, agent_name=None):
@@ -107,21 +73,7 @@ def state(name):
     command = tmux("display-message", "-p", "-t", pane(name), "#{pane_current_command}").stdout
     if command.strip() not in spec["process"]:
         return "shell"
-    lines = _lines(capture(name))
-    if spec_name == "agy" and any(w in " ".join(lines[-16:]).lower() for w in spec["waiting"]):
-        return "prompt"
-    # codex prints its "Working (… esc to interrupt)" line above the input, so look further up.
-    if any(spec["busy"] in l.lower() for l in lines[-(8 if spec_name == "codex" else 3):]):
-        return "busy"
-    tail = " ".join(lines[-12:]).lower()
-    if spec_name != "claude" and any(w in tail for w in spec["waiting"]) and not input_lines(name, lines, spec_name):
-        return "prompt"
-    if input_lines(name, lines, spec_name):
-        return "idle"
-    if any(w in tail for w in spec["waiting"]):
-        return "prompt"
-    return "unknown"
-
+    return screen_state(_lines(capture(name)), spec_name)
 
 def mode(name):
     footer = " ".join(_lines(capture(name))[-2:]).lower()
