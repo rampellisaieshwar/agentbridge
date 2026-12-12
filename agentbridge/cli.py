@@ -1,4 +1,4 @@
-"""agentbridge (short: agb): reach Claude Code, Codex and agy sessions on this Mac from Telegram.
+"""agentbridge (short: agb): reach Claude Code, Codex and agy sessions on this computer from Telegram.
 
   agb claude|codex|agy [args]  start that agent here, bridged, and attach (alias each to this)
   agb agy-setup [--remove]     one-time: install the agentbridge agy plugin (agy only)
@@ -8,7 +8,7 @@
   agb kill <name>
 
   agb on                 turn the bridge on (phone can reach sessions)
-  agb awake [charger|always|never]   when the bridge keeps the Mac awake (default: charger)
+  agb awake [charger|always|never]   when the bridge keeps this computer awake (default: charger)
   agb off                turn it off (stays off after restart; sessions keep running)
   agb toggle             switch on<->off (or click ON / OFF in the bottom bar)
   agb status             on/off, bot, pairing, sessions
@@ -21,7 +21,7 @@
   agb service status
   agb logs               follow the bridge log
   agb token [--clear]   set the Telegram bot token (kept in the macOS Keychain /
-                        Windows Credential Manager)
+                        Windows Credential Manager / on Linux a file only you can read)
   agb pin [--clear]      set the PIN that /unlock asks for on the phone
   agb voice-setup [--remove] [--model small|base]
                         optional: voice notes from the phone (installs speech-to-text)
@@ -160,8 +160,8 @@ def agy_plugin_dir():
     return root
 
 
-def agy_plugin_installed():
-    r = subprocess.run(["agy", "plugin", "list"], capture_output=True, text=True, timeout=20)
+def agy_plugin_installed(binary="agy"):
+    r = subprocess.run([binary, "plugin", "list"], capture_output=True, text=True, timeout=20)
     m = re.search(rf"^- {AGY_PLUGIN}( \((\w+)\))?", r.stdout, re.M)
     return bool(m) and m.group(2) != "disabled"
 
@@ -322,6 +322,8 @@ def cmd_agent(agent_name, args):
         _exec_plain(binary, args)
     name = auto_name(directory, set(tmuxctl.names()))
     size = shutil.get_terminal_size((120, 40))
+    if size.columns <= 0 or size.lines <= 0:  # a terminal reporting 0x0: Python 3.10 returns it as is
+        size = os.terminal_size((120, 40))
     error = tmuxctl.new_session(name, directory, session_env(name, directory, agent_name),
                                 windows_agent_command([binary, *hook_args(agent_name), *args]), size.columns, size.lines)
     if error:
@@ -330,6 +332,84 @@ def cmd_agent(agent_name, args):
     tmuxctl.set_agent(name, agent_name)
     tmuxctl.style_session(name, service_state()[0] == "running", CLICK)
     tmuxctl.attach(name)
+
+
+USER_PATH = os.path.join(config.HOME, "user_path")
+COMMON_BIN = ("~/.local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/local/bin",
+              "~/.npm-global/bin", "~/.bun/bin")
+
+
+def remember_path():
+    """The background bridge runs with launchd's short PATH. Sessions started from the phone
+    use the PATH of the last terminal that ran agb, so claude, codex, agy and node are found."""
+    if sys.platform == "win32" or not sys.stdin.isatty() or not os.environ.get("PATH"):
+        return
+    try:
+        os.makedirs(config.HOME, mode=0o700, exist_ok=True)
+        with open(USER_PATH + ".tmp", "w") as f:
+            f.write(os.environ["PATH"])
+        os.replace(USER_PATH + ".tmp", USER_PATH)
+    except OSError:
+        pass
+
+
+def agent_path():
+    if sys.platform == "win32":
+        return os.environ.get("PATH", "")
+    try:
+        with open(USER_PATH) as f:
+            saved = f.read().strip()
+    except OSError:
+        saved = ""
+    parts = saved.split(":") + os.environ.get("PATH", "").split(":") + [os.path.expanduser(d) for d in COMMON_BIN]
+    return ":".join(dict.fromkeys(p for p in parts if p))
+
+
+def phone_folder_problem(directory):
+    """Why the phone may not start a session in this folder, or None."""
+    directory = os.path.realpath(os.path.expanduser(directory))
+    if not os.path.isdir(directory):
+        return f"No such folder: {directory}"
+    if inside_bridge(directory):
+        return "Refused: that is AgentBridge's own folder."
+    home = os.path.realpath(os.path.expanduser("~"))
+    if directory == home or os.path.dirname(directory) == directory:
+        # The policy lets a session edit its own project: a whole home folder or drive is too much.
+        return f"Pick a project folder inside {directory}, not the whole of it."
+    return None
+
+
+def start_for_phone(agent_name, directory):
+    """Start a bridged session from the phone (/new). Returns (name, None) or (None, why not)."""
+    if agent_name not in AGENT_CLI:
+        return None, f"Unknown agent {agent_name}. Use claude, codex or agy."
+    directory = os.path.realpath(os.path.expanduser(directory))
+    problem = phone_folder_problem(directory)
+    if problem:
+        return None, problem
+    path = agent_path()
+    binary = os.environ.get(f"AB_{agent_name.upper()}_BIN") or shutil.which(agent_name, path=path)
+    if not binary:
+        return None, (f"{agent_name} was not found. Run any agb command once in a terminal "
+                      "so the bridge learns your PATH, then try again.")
+    if agent_name == "agy" and not os.environ.get("AB_AGY_BIN"):
+        try:
+            ready = agy_plugin_installed(binary)
+        except (OSError, subprocess.SubprocessError):
+            ready = False
+        if not ready:
+            return None, "agy is not bridged yet. Run  agb agy-setup  once at the computer."
+    name = auto_name(directory, set(tmuxctl.names()))
+    env = session_env(name, directory, agent_name)
+    if sys.platform != "win32":
+        env["PATH"] = path
+    error = tmuxctl.new_session(name, directory, env,
+                                windows_agent_command([binary, *hook_args(agent_name)]))
+    if error:
+        return None, f"Could not start the session: {error}"
+    tmuxctl.set_agent(name, agent_name)
+    tmuxctl.style_session(name, True, CLICK)
+    return name, None
 
 
 def cmd_claude(args):
@@ -369,6 +449,10 @@ def cmd_bridge(args):
                     raise
             return
         keep_awake(os.environ.get("AB_KEEP_AWAKE", "never"))
+    elif sys.platform.startswith("linux"):
+        # The systemd unit passes --keep-awake; in a terminal it defaults to never (sleeps normally).
+        from .drivers.linuxpower import keep_awake
+        keep_awake(args.keep_awake if "--keep-awake" in sys.argv else os.environ.get("AB_KEEP_AWAKE", "never"))
     from . import bridge
     bridge.run()
 
@@ -386,17 +470,48 @@ def install_service():
     require_service().install([launcher("agentbridge"), "bridge"], LOG, config.HOME, awake_mode())
 
 
+def linux_awake_note():
+    """Linux: what keep-awake really holds (polkit may allow only the idle lock), or ''."""
+    if not sys.platform.startswith("linux") or awake_mode() == "never":
+        return ""
+    from .drivers import linuxpower
+    what = linuxpower.held()
+    if what == "idle":
+        return "; automatic suspend blocked, full sleep block needs: agb awake --polkit"
+    if what == "" and linuxpower.wanted(awake_mode()):
+        return "; keep-awake NOT held, see agb logs"
+    return ""
+
+
+def install_polkit_rule():
+    from .drivers import linuxpower
+    import getpass
+    rule = linuxpower.POLKIT_RULE.format(user=getpass.getuser())
+    print(f"This lets the AgentBridge service block sleep for user {getpass.getuser()}. It writes "
+          f"{linuxpower.POLKIT_FILE} (sudo asks for your password):\n\n{rule}")
+    r = subprocess.run(["sudo", "tee", linuxpower.POLKIT_FILE], input=rule, text=True, stdout=subprocess.DEVNULL)
+    if r.returncode:
+        sys.exit("Not installed. Nothing was changed.")
+    if service_state()[0] == "running":
+        install_service()  # restart: the new lock is taken at start
+    print("Installed. Remove it any time: sudo rm " + linuxpower.POLKIT_FILE)
+
+
 def cmd_awake(a):
-    """When the bridge keeps the Mac awake: charger (default), always, or never."""
-    machine = "PC" if sys.platform == "win32" else "Mac"
+    """When the bridge keeps the computer awake: charger (default), always, or never."""
+    machine = config.MACHINE
+    if getattr(a, "polkit", False):
+        if not sys.platform.startswith("linux"):
+            sys.exit("--polkit is for Linux only.")
+        return install_polkit_rule()
     if not a.mode:
-        print(f"Keep-awake: {awake_mode()} ({machine} {AWAKE_MODES[awake_mode()]}). "
+        print(f"Keep-awake: {awake_mode()} ({machine} {AWAKE_MODES[awake_mode()]}{linux_awake_note()}). "
               "Change: agb awake charger|always|never")
         return
     config.write_config({"AWAKE": a.mode})
     if service_state()[0] == "running":
         install_service()  # restart under the new keep-awake setting
-    print(f"Keep-awake: {a.mode}. While the bridge is on, the {machine} is {AWAKE_MODES[a.mode]}."
+    print(f"Keep-awake: {a.mode}. While the bridge is on: {machine} {AWAKE_MODES[a.mode]}."
           + (" On battery it can sleep, and the phone can't reach it then." if a.mode == "charger" else ""))
 
 
@@ -449,8 +564,17 @@ def notify(text):
     """A status line on the phone: silent and italic, like the bridge's own notes."""
     import html
     chat = paired_chat()
-    return bool(chat and telegram("sendMessage", chat_id=chat, text=f"<i>{html.escape(text, quote=False)}</i>",
-                                  parse_mode="HTML", disable_notification=True))
+    if not chat:
+        return False
+    for attempt in range(3):  # a click on the bar has nobody watching: retry a brief network blip
+        if telegram("sendMessage", chat_id=chat, text=f"<i>{html.escape(text, quote=False)}</i>",
+                    parse_mode="HTML", disable_notification=True):
+            return True
+        time.sleep(1 + attempt)
+    return False
+
+
+BOARD_OFF = "📋 <b>Sessions</b>\n🔴 <i>Bridge is off: sessions can't be reached from here.</i>"
 
 
 def board_off():
@@ -461,8 +585,14 @@ def board_off():
     except sqlite3.OperationalError:
         row = None
     if chat and row:
-        telegram("editMessageText", chat_id=chat, message_id=int(row[0]), parse_mode="HTML",
-                 text="📋 <b>Sessions</b>\n🔴 <i>Bridge is off: sessions can't be reached from here.</i>")
+        text = BOARD_OFF
+        telegram("editMessageText", chat_id=chat, message_id=int(row[0]), parse_mode="HTML", text=text)
+        try:  # record it, or the restarted bridge thinks the board is unchanged and leaves "off" up
+            conn = db()
+            conn.execute("insert or replace into kv values('board_text', ?)", (text,))
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
 
 
 def service_state():
@@ -481,7 +611,7 @@ def cmd_on(_):
     install_service()
     tmuxctl.style_all(service_state()[0] == "running", CLICK)
     sent = notify("🟢 Bridge is on. Your sessions are reachable again.")
-    machine = "PC" if sys.platform == "win32" else "Mac"
+    machine = config.MACHINE
     print(f"Bridge ON: reachable from your phone, {machine} {AWAKE_MODES[awake_mode()]}, starts at login."
           + ("" if sent else " (Could not message the phone.)"))
 
@@ -492,11 +622,11 @@ def cmd_off(_):
         print("Bridge is already off.")
         return
     board_off()
-    sent = notify(f"🔴 Bridge turned off at the {'PC' if sys.platform == 'win32' else 'Mac'}. Sessions keep running, but this chat can't reach them "
+    sent = notify(f"🔴 Bridge turned off at the {config.MACHINE}. Sessions keep running, but this chat can't reach them "
                   "until it is turned on again.")
     require_service().stop()  # stays off after a restart; releases keep-awake
     tmuxctl.style_all(False, CLICK)
-    machine = "PC" if sys.platform == "win32" else "Mac"
+    machine = config.MACHINE
     print(f"Bridge OFF: phone can't reach sessions, {machine} sleeps normally, stays off after restart."
           + ("" if sent else " (Could not message the phone.)") + "\nTurn it back on with: agb on")
 
@@ -576,19 +706,46 @@ def cmd_click(a):
             lock.close()
 
 
+PIN_TRIES = 3
+
+
+def ask_current_pin():
+    """Changing or removing a PIN needs the current one (3 tries). True if it was given."""
+    from . import masked
+    for left in range(PIN_TRIES - 1, -1, -1):
+        if policy.pin_ok(RUN_DIR, masked.ask("Current PIN: ")):
+            return True
+        print("Wrong PIN." + (f" {left} {'try' if left == 1 else 'tries'} left." if left else ""))
+    return False
+
+
 def cmd_pin(a):
-    """Set the phone-unlock PIN. Only here at the Mac: the phone can never set or change it."""
-    import getpass
+    """Set the PIN that /new and /unlock ask for. Only here at the computer: the phone can never set
+    or change it. Changing or removing it needs the current PIN; --reset is for a forgotten one.
+    The phone is told every time, so a change you did not make does not go unnoticed."""
+    from . import masked
     path = policy.pin_path(RUN_DIR)
-    if a.clear:
-        if os.path.exists(path):
+    have = os.path.exists(path)
+    reset, clear = getattr(a, "reset", False), getattr(a, "clear", False)
+    if reset and not have:
+        reset = False  # nothing to reset: just set one
+    if have and not reset:
+        if not ask_current_pin():
+            sys.exit("PIN not changed. Forgot it? Run: agb pin --reset")
+    elif reset:
+        print("This replaces the PIN without the old one. Your phone will be told it was reset.")
+        if input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("PIN not changed.")
+    if clear:
+        if have:
             os.remove(path)
-        print("PIN removed: /unlock is off.")
+        notify(f"🔑 The PIN was removed at the {config.MACHINE}. /new and /unlock are off until one is set.")
+        print("PIN removed: /new and /unlock are off.")
         return
-    pin = getpass.getpass("New unlock PIN (4-32 characters, no spaces): ")
+    pin = masked.ask("New PIN (4-32 characters, no spaces): ")
     if not (4 <= len(pin) <= 32) or " " in pin:
         sys.exit("PIN must be 4-32 characters with no spaces.")
-    if getpass.getpass("Again: ") != pin:
+    if masked.ask("Again: ") != pin:
         sys.exit("The two PINs did not match.")
     policy.set_pin(RUN_DIR, pin)
     try:  # a new PIN also lifts any lockout from wrong tries
@@ -597,7 +754,9 @@ def cmd_pin(a):
         conn.commit()
     except sqlite3.OperationalError:
         pass
-    print("PIN set. From the phone: /unlock <session> [minutes], then send the PIN.")
+    what = "reset (without the old PIN)" if reset else ("changed" if have else "set")
+    notify(f"🔑 The PIN was {what} at the {config.MACHINE}. If that was not you, run agb pin --reset there.")
+    print(f"PIN {what.split()[0]}. The phone asks for it for /new and /unlock.")
 
 
 VOICE_MODELS = {"small": 400_000_000, "base": 130_000_000}  # name -> minimum plausible size (bytes)
@@ -619,9 +778,13 @@ def cmd_voice_setup(a):
               "whisper-cpp and ffmpeg stay installed (other tools may use them). To remove them too:\n"
               "  brew uninstall whisper-cpp ffmpeg")
         return
-    brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
+    brew = shutil.which("brew") or ("/opt/homebrew/bin/brew" if sys.platform == "darwin" else None)
     missing = [pkg for pkg, binary in (("whisper-cpp", "whisper-cli"), ("ffmpeg", "ffmpeg"))
                if not shutil.which(binary)]
+    if missing and not brew:
+        sys.exit(f"Voice notes need {' and '.join(missing)} (whisper-cli and ffmpeg on the PATH). Install them, "
+                 "e.g. sudo apt install ffmpeg, and whisper.cpp from https://github.com/ggml-org/whisper.cpp "
+                 "or Homebrew on Linux (brew install whisper-cpp), then run: agb voice-setup")
     if missing:
         print(f"Installing {', '.join(missing)} with Homebrew…")
         if subprocess.run([brew, "install", *missing]).returncode:
@@ -679,26 +842,27 @@ def save_token(token):
 
 
 def cmd_token(a):
-    import getpass
     if a.clear:
         config.delete_token()
-        store = "Windows Credential Manager" if sys.platform == "win32" else "Keychain"
-        print(f"Bot token removed from the {store} and config.")
+        store = config.TOKEN_STORE
+        print(f"Bot token removed from the {store} and config." if store != "config file"
+              else "Bot token removed from the config file.")
         return
-    token = getpass.getpass("Telegram bot token (from @BotFather; not shown while typing): ").strip()
+    from . import masked
+    token = masked.ask("Telegram bot token (from @BotFather; shown as *): ").strip()
     bot, where = save_token(token)
     if not bot:
         sys.exit("Telegram did not accept that token. Nothing was changed.")
-    print(f"Token for @{bot} saved in the {('Windows Credential Manager' if sys.platform == 'win32' else 'macOS Keychain') if where == 'keychain' else 'config file'}."
+    print(f"Token for @{bot} saved in the {config.TOKEN_STORE if where == 'keychain' else 'config file'}."
           " The bridge uses it from now on.")
 
 
 def cmd_status(_):
     state, pid = service_state()
     on = state == "running"
-    machine = 'PC' if sys.platform == 'win32' else 'Mac'
+    machine = config.MACHINE
     pid_info = f"pid {pid}; " if pid else ""
-    print(f"Bridge:    {'ON' if on else 'OFF'}" + (f" ({pid_info}{machine} {AWAKE_MODES[awake_mode()]})" if on else
+    print(f"Bridge:    {'ON' if on else 'OFF'}" + (f" ({pid_info}{machine} {AWAKE_MODES[awake_mode()]}{linux_awake_note()})" if on else
           ("" if state is None else f" ({state})")))
     bot = telegram("getMe") if env_value("TELEGRAM_BOT_TOKEN") else None
     print(f"Token:     {config.token_location() or 'not set (agentbridge token)'}")
@@ -743,6 +907,7 @@ def cmd_unpair(_):
 
 def main():
     argv = sys.argv[1:]
+    remember_path()
     if argv[:1] and argv[0] in AGENT_CLI:
         return cmd_agent(argv[0], argv[1:])  # every arg belongs to the agent, so no argparse
     extra = []
@@ -782,7 +947,7 @@ def main():
     mig.add_argument("--from", dest="old", required=True)
     mig.set_defaults(fn=lambda a: sys.exit(__import__("agentbridge.migrate", fromlist=["run"]).run(
         sys.modules[__name__], a.old)))
-    aliases = sub.add_parser("aliases", help="manage PowerShell profile aliases")
+    aliases = sub.add_parser("aliases", help="remove the AgentBridge aliases from your shell profile")
     aliases.add_argument("--remove", action="store_true", required=True)
     aliases.set_defaults(fn=lambda _: print("Removed AgentBridge profile block." if setup_wizard.remove_aliases(setup_wizard.rc_file()) else "No AgentBridge profile block found."))
     sub.add_parser("setup").set_defaults(fn=lambda _: sys.exit(setup_wizard.run(sys.modules[__name__])))
@@ -791,9 +956,11 @@ def main():
     tok.set_defaults(fn=cmd_token)
     awake = sub.add_parser("awake")  # when the bridge keeps the Mac awake
     awake.add_argument("mode", nargs="?", choices=sorted(AWAKE_MODES))
+    awake.add_argument("--polkit", action="store_true", help="Linux: let the bridge block sleep (installs a polkit rule with sudo)")
     awake.set_defaults(fn=cmd_awake)
     pin = sub.add_parser("pin")  # set the PIN for /unlock from the phone (or --clear)
     pin.add_argument("--clear", action="store_true")
+    pin.add_argument("--reset", action="store_true", help="set a new PIN without the old one (forgotten)")
     pin.set_defaults(fn=cmd_pin)
     agy = sub.add_parser("agy-setup")  # install (or --remove) the agentbridge agy plugin
     agy.add_argument("--remove", action="store_true")
@@ -803,7 +970,11 @@ def main():
     svc.set_defaults(fn=cmd_service)
     a = p.parse_args(argv)
     a.extra = extra
-    a.fn(a)
+    try:
+        a.fn(a)
+    except KeyboardInterrupt:  # Ctrl-C at a prompt: a word, not a Python traceback
+        print("\nCancelled.", file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == "__main__":

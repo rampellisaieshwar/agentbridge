@@ -1,0 +1,18 @@
+{
+  "name": "agentbridge",
+  "version": "0.3.0",
+  "description": "Reach Claude Code, Codex and agy sessions on your computer from Telegram (npm installer for the agentbridge-tg Python package)",
+  "keywords": ["claude-code", "codex", "telegram", "agents", "tmux", "cli"],
+  "homepage": "https://rampellisaieshwar.github.io/agentbridge/",
+  "repository": {"type": "git", "url": "git+https://github.com/rampellisaieshwar/agentbridge.git", "directory": "npm"},
+  "bugs": "https://github.com/rampellisaieshwar/agentbridge/issues",
+  "license": "MIT",
+  "author": "Rampelli Sai Eshwar",
+  "bin": {
+    "agentbridge": "bin/agentbridge.js",
+    "agb": "bin/agb.js"
+  },
+  "files": ["bin", "lib", "README.md", "LICENSE"],
+  "os": ["darwin", "linux", "win32"],
+  "engines": {"node": ">=18"}
+}

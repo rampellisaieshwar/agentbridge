@@ -17,6 +17,11 @@ import subprocess
 import sys
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# What messages call this computer, and where the bot token is kept when not in config.env.
+MACHINE = {"win32": "PC", "darwin": "Mac"}.get(sys.platform, "computer")
+MACHINE_LONG = {"win32": "Windows PC", "darwin": "Mac"}.get(sys.platform, "Linux computer")
+TOKEN_STORE = {"win32": "Windows Credential Manager", "darwin": "macOS Keychain"}.get(sys.platform, "config file")
 def _default_home():
     if sys.platform == "win32":
         return os.path.join(os.environ.get("LOCALAPPDATA") or
@@ -105,7 +110,7 @@ def get_token():
 
 def token_location():
     if get_keychain_token():
-        return "Windows Credential Manager" if sys.platform == "win32" else "macOS Keychain"
+        return TOKEN_STORE
     return "config.env" if read_config().get("TELEGRAM_BOT_TOKEN") else None
 
 

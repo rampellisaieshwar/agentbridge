@@ -55,12 +55,12 @@ def run(cli, old, say=print):
         conf = json.load(open(voice))
         conf["model"] = os.path.join(config.MODELS_DIR, os.path.basename(conf.get("model", "")))
         json.dump(conf, open(voice, "w"))
-    say("3. Bot token -> " + ("Windows Credential Manager" if sys.platform == "win32" else "macOS Keychain"))
+    say("3. Bot token -> " + config.TOKEN_STORE)
     env = read_env(os.path.join(old, ".env"))
     token = env.pop("TELEGRAM_BOT_TOKEN", "")
     if token:
         where = config.set_token(token)
-        say(f"   saved in the {('Windows Credential Manager' if sys.platform == 'win32' else 'macOS Keychain') if where == 'keychain' else 'config file'}")
+        say(f"   saved in the {config.TOKEN_STORE if where == 'keychain' else 'config file'}")
     rest = {k: v for k, v in env.items() if k in ("TELEGRAM_CHAT_ID", "AB_TRANSPORT")}
     if rest:
         config.write_config(rest)
@@ -68,8 +68,10 @@ def run(cli, old, say=print):
     if cli.agy_plugin_installed():
         cli.cmd_agy_setup(type("A", (), {"remove": False})())
     from . import setup_wizard
-    agents = [a for a in ("claude", "codex") if shutil.which(a)]
     rc = setup_wizard.rc_file()
+    rc_text = open(rc).read() if os.path.exists(rc) else ""
+    # installed agents, plus any agent the old install had an alias for (re-pointed even if not on PATH)
+    agents = [a for a in ("claude", "codex") if shutil.which(a) or f"alias {a}=" in rc_text]
     if sys.platform == "win32" or (os.path.exists(rc) and any(f"alias {a}=" in open(rc).read() for a in agents + ["agy"])):
         if cli.agy_plugin_installed():
             agents.append("agy")

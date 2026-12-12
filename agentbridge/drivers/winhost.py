@@ -119,6 +119,10 @@ def escape(name):
     _send(name, "\x1b")
 
 
+def press_enter(name):
+    _send(name, "\r")
+
+
 def set_mode(name, target):
     for _ in range(7):
         if mode(name) == target:
@@ -197,6 +201,10 @@ def attach(name):
     # the Python that a click on the bottom bar runs `agentbridge click` with
     subprocess.run([_binary(), "attach", "--name", PREFIX + name], check=False,
                    env={**os.environ, "AGENTBRIDGE_PYTHON": sys.executable})
+
+
+def show_message(name, text):
+    """No status line to write to on Windows: the phone warning is enough."""
 
 
 def kill(name):

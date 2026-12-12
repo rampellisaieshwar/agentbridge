@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Telegram transport test: real bridge process, fake Telegram Bot API, no Claude needed.
 Run: .venv/bin/python tests/test_telegram.py"""
-import http.server, json, os, re, shutil, subprocess, sys, threading, time
+import http.server, json, os, re, shutil, signal, subprocess, sys, threading, time
 import httpx
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,6 +14,7 @@ ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")},
        "AB_TRANSPORT": "telegram", "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "",
        "AB_TG_BASE": f"http://127.0.0.1:{API}", "AB_TG_POLL": "1", "AB_TG_ERROR_WAIT": "1", "AB_TG_AUTH_WAIT": "2", "AB_HOOK_PORT": str(HOOK),
        "AB_RUN_DIR": RUN, "AB_DB": T + "/tg.db", "AB_APPROVAL_TTL": "30",
+       "AB_CLAUDE_BIN": T + "/bin/fakeclaude",  # /new starts this: asks to trust, then looks idle
        "TMUX_TMPDIR": T}  # private tmux server: real sessions cannot leak into the test
 PY = ROOT + "/.venv/bin/python"
 
@@ -146,6 +147,10 @@ P = bridge()
 
 print("--- pairing")
 check("pair code written for the Mac", expect("help", "setMyCommands") is not None and os.path.exists(RUN + "/pair_code"))
+first = open(RUN + "/pair_code").read().strip()
+P.terminate(); P.wait(); P = bridge()  # setup restarts the bridge right after showing the code
+check("restart while unpaired keeps the code already shown", open(RUN + "/pair_code").read().strip() == first,
+      open(RUN + "/pair_code").read())
 check("/start when unpaired gives a hint", say_and_expect("/start", "not paired"))
 n = len(sent()); msg("/pair 000000", kind="group"); time.sleep(1.5)
 check("group chat cannot pair", len(sent()) == n, sent()[n:])
@@ -249,7 +254,7 @@ httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeou
     "tool_input": {"questions": [COLOR], "answers": {"Which color?": "Red"}}}})
 th.join(10)
 check("answered at the Mac first -> phone told, no decision from phone",
-      res == [{"decision": None}] and expect("Question .* was answered at the Mac", start=n), res)
+      res == [{"decision": None}] and expect("Question .* was answered at the (Mac|PC|computer)", start=n), res)
 
 print("--- delivery failures")
 FAIL_NEXT.append(429)
@@ -421,15 +426,22 @@ subprocess.run(["tmux", "kill-session", "-t", "=ab-ul"], env=ENV, capture_output
 print("--- photos and files from the phone")
 import shutil as _sh
 BIN = T + "/bin"; os.makedirs(BIN, exist_ok=True)
-_sh.copy("/bin/cat", BIN + "/claude")
-subprocess.run(["codesign", "--force", "-s", "-", BIN + "/claude"], capture_output=True)
+# A process tmux reports as "claude" that copies keystrokes out like cat (see test_agents for why
+# Linux uses a Python symlink instead of a copied system binary).
+if sys.platform == "darwin":
+    _sh.copy("/bin/cat", BIN + "/claude")
+    subprocess.run(["codesign", "--force", "-s", "-", BIN + "/claude"], capture_output=True)
+    CAT_ARGS = ""
+else:
+    os.symlink(os.path.realpath(sys.executable), BIN + "/claude")
+    CAT_ARGS = " -c 'import os; [os.write(1, d) for d in iter(lambda: os.read(0, 1024), b\"\")]'"
 CKEYS = T + "/claude-keys.txt"
 IDLE = "─" * 50 + "\n❯ \n" + "─" * 50 + "\n  ⏸ manual mode on · ? for shortcuts\n"
 def claude_pane(screen=IDLE):
     """Looks like an idle Claude (process 'claude', input box) and records what the bridge types."""
     open(T + "/claude-screen.txt", "w").write(screen)
     if os.path.exists(CKEYS): os.remove(CKEYS)
-    cmd = f"clear; cat {T}/claude-screen.txt; stty raw -echo; exec {BIN}/claude > {CKEYS}"
+    cmd = f"clear; cat {T}/claude-screen.txt; stty raw -echo; exec {BIN}/claude{CAT_ARGS} > {CKEYS}"
     subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
     subprocess.run(["tmux", "new-session", "-d", "-s", "ab-img", "-x", "120", "-y", "20", cmd], env=ENV)
     time.sleep(0.6)
@@ -485,7 +497,7 @@ def voice(fid, words, duration=5):
     msg(None, voice={"file_id": fid, "duration": duration, "mime_type": "audio/ogg"})
 claude_pane(); say_and_expect("/use img", "Active session: img")
 n = len(sent()); voice("v0", "hello")
-check("voice off: phone told how to turn it on", expect("Voice notes are off on this Mac.*agb voice-setup", start=n))
+check("voice off: phone told how to turn it on", expect("Voice notes are off on this (Mac|PC|computer).*agb voice-setup", start=n))
 open(BIN + "/ffmpeg", "w").write('#!/bin/bash\nin=""; while [ $# -gt 1 ]; do [ "$1" = "-i" ] && in="$2"; shift; done; cp "$in" "$1"\n')
 open(BIN + "/whisper-cli", "w").write('#!/bin/bash\nwhile [ $# -gt 0 ]; do case "$1" in -f) f="$2";; -of) o="$2";; esac; shift; done; '
                                       'sed "1s/^SAY://" "$f" > "$o.txt"\n')
@@ -557,7 +569,7 @@ if m:
 n = len(sent()); agy_pane(agy_screen("echo answered-at-mac"))
 m = expect(r"Allow command\?.*answered-at-mac", start=n, secs=10)
 agy_pane("─" * 40 + "\n> Accept-edits mode: file edits auto-approved\n" + "─" * 40 + "\n? for shortcuts\n")
-check("prompt answered at the Mac -> phone told", expect(r"answered at the Mac", start=n, secs=8))
+check("prompt answered at the Mac -> phone told", expect(r"answered at the (Mac|PC|computer)", start=n, secs=8))
 if m:
     k = len(sent("answerCallbackQuery")); tap("y:" + appr_id(m), text=m["text"])
     check("late tap after the Mac answered: refused, no key", expect("already", "answerCallbackQuery", k) and keys(2) == b"")
@@ -603,11 +615,11 @@ if m:
     k = len(sent("answerCallbackQuery")); tap("y:" + re.search(r"y:([0-9a-f]{4})", json.dumps(m))[1])
     check("old Allow button after the restart does nothing", expect("orphaned|no longer waiting", "answerCallbackQuery", k))
 
-n = len(sent()); os.kill(P.pid, 19)  # SIGSTOP: the Mac is asleep
+n = len(sent()); os.kill(P.pid, signal.SIGSTOP)  # the Mac is asleep (signal numbers differ: macOS 17, Linux 19)
 for i in range(3):
     msg("/help", age=600 + i)  # sent while asleep, now old
 msg("/status")  # sent just now
-time.sleep(1); os.kill(P.pid, 18)  # SIGCONT: awake
+time.sleep(1); os.kill(P.pid, signal.SIGCONT)  # awake
 check("after sleep: old messages summarised once", expect("Ignored 3 messages older than 5 minutes", start=n, secs=15))
 check("after sleep: the fresh message still handled", expect("No active session|▸ ", start=n, secs=10))
 
@@ -615,6 +627,86 @@ BADAUTH[0] = True; time.sleep(4)
 check("token rejected: bridge keeps running", P.poll() is None)
 BADAUTH[0] = False
 check("token fixed: works again without a restart", say_and_expect("/help", "/list"))
+
+print("--- /new from the phone")
+OUT = os.path.realpath(__import__("tempfile").mkdtemp(prefix="ab-new-"))  # outside the repo: the bridge refuses its own folder
+PROJ = OUT + "/proj one"; os.makedirs(PROJ + "/sub", exist_ok=True)
+from agentbridge import policy as _policy
+if os.path.exists(_policy.pin_path(RUN)): os.remove(_policy.pin_path(RUN))
+check("/new <folder> claude without a PIN set: refused", say_and_expect(f"/new {PROJ} claude", "needs it\\): agb pin"))
+_policy.set_pin(RUN, "4826")
+import sqlite3 as _sql  # the unlock tests above paused PIN entry: start clean
+_db = _sql.connect(T + "/tg.db"); _db.execute("delete from kv where k in ('pin_paused_until','pin_fails','pin_disabled')"); _db.commit(); _db.close()
+open(BIN + "/fakeclaude", "w").write(
+    "#!/bin/sh\nclear; echo 'Do you trust the files in this folder?'; echo '> 1. Yes, I trust this folder'\n"
+    f"read x; clear; cat {T}/claude-screen.txt; stty raw -echo; exec {BIN}/claude{CAT_ARGS} > {T}/new-keys.txt\n")
+os.chmod(BIN + "/fakeclaude", 0o755); open(T + "/claude-screen.txt", "w").write(IDLE)
+m = say_and_expect("/new", r"Use this folder")
+check("/new alone opens the folder browser at home", m and os.path.expanduser("~") in m["text"], m)
+check("home browser offers ➕ New folder", m and re.search(r"f:[0-9a-f]{4}:mk", json.dumps(m)), m)
+pid = re.search(r"f:([0-9a-f]{4}):", json.dumps(m or {}))
+if pid:
+    k = len(sent("editMessageText")); tap(f"f:{pid[1]}:up", message_id=77)
+    up = expect(r"Use this folder", "editMessageText", k)
+    check("Up shows the parent folder", up and os.path.dirname(os.path.expanduser("~")) in up["text"], up)
+check("whole home folder refused", say_and_expect("/new ~ claude", "Pick a project folder inside"))
+check("missing folder refused", say_and_expect("/new /no/such/dir claude", "No such folder"))
+check("unknown agent word becomes part of the path", say_and_expect(f"/new {OUT} gpt", "No such folder"))
+m = say_and_expect(f"/new {PROJ}", r"Which agent")
+check("/new <folder> asks which agent", m and "a:codex" in json.dumps(m), m)
+own = say_and_expect(f"/new {PROJ}", r"Which agent")  # its own picker: the one above is used below
+pick = re.search(r"f:([0-9a-f]{4}):back", json.dumps(own or {}))
+if pick:  # Back to the folder view of a folder outside home: no New folder there
+    k = len(sent("editMessageText")); tap(f"f:{pick[1]}:back", message_id=80)
+    view = expect(r"Use this folder", "editMessageText", k)
+    check("no ➕ New folder outside the home folder", view and ":mk" not in json.dumps(view), view)
+pid = re.search(r"f:([0-9a-f]{4}):a:claude", json.dumps(m or {}))
+if pid:
+    n = len(sent()); tap(f"f:{pid[1]}:a:claude", message_id=78)
+    check("agent tap asks for the PIN", expect(r"Send your PIN to start Claude", start=n))
+    n = len(sent()); k = len(sent("deleteMessage")); msg("0000")
+    check("wrong PIN: nothing started, PIN message deleted", expect("Nothing was started", start=n)
+          and expect(".", "deleteMessage", k) and not subprocess.run(["tmux", "has-session", "-t", "=ab-proj-one"], env=ENV, capture_output=True).returncode == 0)
+    n = len(sent()); tap(f"f:{pid[1]}:a:claude", message_id=78)
+    check("old picker button is gone after use", expect("expired", "answerCallbackQuery", 0))
+    n = len(sent()); msg(f"/new {PROJ} claude"); expect(r"Send your PIN", start=n); msg("4826")
+    trust = expect(r"trust this folder", start=n, secs=15)
+    check("new session shows the trust question with buttons", trust and "e:proj-one" in json.dumps(trust), trust)
+    check("the session exists", subprocess.run(["tmux", "has-session", "-t", "=ab-proj-one"], env=ENV).returncode == 0)
+    n = len(sent()); tap("e:proj-one", message_id=79)
+    check("Trust tap: session ready and active", expect(r"Ready: claude.*active session", start=n, secs=15))
+    check("the next text goes to the new session", say_and_expect("/status", r"proj-one"))
+    k = len(sent("answerCallbackQuery")); tap("e:proj-one")
+    check("Enter refused once the session is started", expect("still starting", "answerCallbackQuery", k))
+n = len(sent()); msg(f"/new {PROJ}/sub claude"); expect(r"Send your PIN", start=n); msg("4826")
+trust = expect(r"trust this folder", start=n, secs=15)
+if trust:
+    tap("k:sub"); time.sleep(1.5)
+check("typed /new <folder> claude starts at once; Cancel closes it", trust and
+      subprocess.run(["tmux", "has-session", "-t", "=ab-sub"], env=ENV, capture_output=True).returncode, trust)
+check("/new in the bridge's own folder refused", say_and_expect(f"/new {ROOT} claude", "AgentBridge's own folder"))
+print("--- /end and /exit from the phone")
+def alive(name): return subprocess.run(["tmux", "has-session", "-t", f"=ab-{name}"], env=ENV, capture_output=True).returncode == 0
+if alive("proj-one"):
+    m = say_and_expect("/end proj-one", r"End this claude session")
+    z = re.search(r"z:([0-9a-f]{4}):c", json.dumps(m or {}))
+    check("/end asks first, with End and Keep buttons", z and "claude --resume" in m["text"], m)
+    if z:
+        k = len(sent("editMessageText")); tap(f"z:{z[1]}:c", message_id=90)
+        check("Keep: session still running", expect("Kept proj-one", "editMessageText", k) and alive("proj-one"))
+        k = len(sent("answerCallbackQuery")); tap(f"z:{z[1]}:e", message_id=90)
+        check("used End button expired, nothing ended", expect("expired", "answerCallbackQuery", k) and alive("proj-one"))
+    msg("/use proj-one")
+    m = say_and_expect("/exit", r"proj-one.{0,6}End this")
+    z = re.search(r"z:([0-9a-f]{4}):e", json.dumps(m or {}))
+    check("/exit alone asks about the active session", z, m)
+    if z:
+        k = len(sent("editMessageText")); tap(f"z:{z[1]}:e", message_id=91)
+        check("End tap: session closed", expect("Ended proj-one", "editMessageText", k) and not alive("proj-one"))
+        check("no active session after ending it", say_and_expect("/status", r"No active session|No session"))
+check("/end of a missing session", say_and_expect("/end nosuch", "No session nosuch"))
+subprocess.run(["tmux", "kill-session", "-t", "=ab-proj-one"], capture_output=True, env=ENV)
+shutil.rmtree(OUT, ignore_errors=True)
 
 print("--- restart")
 P.terminate(); P.wait()

@@ -11,7 +11,7 @@ from .screen import AGENTS, _lines, _input_box, _codex_input, screen_state
 
 
 # Full path: a bar click runs ab with tmux's own environment, whose PATH may lack Homebrew.
-TMUX_BIN = shutil.which("tmux") or next((p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux")
+TMUX_BIN = shutil.which("tmux") or next((p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
                                         if os.path.exists(p)), "tmux")
 
 
@@ -129,6 +129,10 @@ def escape(name):
     tmux("send-keys", "-t", pane(name), "Escape")
 
 
+def press_enter(name):
+    tmux("send-keys", "-t", pane(name), "Enter")
+
+
 def set_mode(name, target):
     for _ in range(7):
         if mode(name) == target:
@@ -222,3 +226,8 @@ def attach(name):
 
 def kill(name):
     tmux("kill-session", "-t", session(name))
+
+
+def show_message(name, text):
+    """A notice in the session's status line, for whoever is at its terminal."""
+    tmux("display-message", "-d", "15000", "-t", session(name), text)

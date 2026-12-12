@@ -3,12 +3,12 @@
 terminal  runs agent CLIs in sessions the bridge can read and type into.
           Today: tmux (macOS, Linux). A Windows driver (ConPTY) would provide the same functions:
             names() alive(n) capture(n, lines) state(n) agent(n) set_agent(n, a)
-            send_text(n, text) escape(n) set_mode(n, m) mode(n) input_lines(n)
+            send_text(n, text) escape(n) press_enter(n) set_mode(n, m) mode(n) input_lines(n)
             is_private(n) set_private(n, p) shared_names()
             style_session(n, bridge_on, click_cmd) style_all(bridge_on, click_cmd)
             agy_prompt(n) agy_answer(n, allow) tmux(*args)  [new_session / attach / kill used by cli]
 service   keeps the bridge running in the background, at login, and the machine awake.
-          Today: launchd (macOS). Linux would be systemd --user, Windows a Task Scheduler task:
+          launchd (macOS), systemd --user (Linux), a Task Scheduler task (Windows):
             install(command, log_file, workdir) uninstall() stop() state() running() installed()
 """
 import sys
@@ -19,7 +19,7 @@ else:
     from . import tmux as terminal
 
 # The contract every driver must meet (tests/test_drivers.py checks it).
-TERMINAL_API = ("names", "alive", "capture", "state", "agent", "set_agent", "send_text", "escape", "mode",
+TERMINAL_API = ("names", "alive", "capture", "state", "agent", "set_agent", "send_text", "escape", "press_enter", "mode",
                 "set_mode", "input_lines", "is_private", "set_private", "shared_names", "style_session",
                 "style_all", "agy_prompt", "agy_answer", "new_session", "attach", "kill")
 SERVICE_API = ("install", "uninstall", "stop", "state", "running", "installed")
@@ -28,7 +28,9 @@ if sys.platform == "win32":
     from . import winsched as service
 elif sys.platform == "darwin":
     from . import launchd as service
-else:  # pragma: no cover - not built yet
+elif sys.platform.startswith("linux"):
+    from . import systemd as service
+else:  # pragma: no cover - other systems: run `agentbridge bridge` in a terminal
     service = None
 
 

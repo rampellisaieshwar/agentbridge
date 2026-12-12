@@ -29,7 +29,7 @@ from .httpserver import App, HTTPException, JSONResponse, PlainTextResponse, Req
 from . import config, policy
 from .drivers import terminal as tmuxctl
 
-MACHINE = "PC" if sys.platform == "win32" else "Mac"  # what phone messages call this computer
+MACHINE = config.MACHINE  # what phone messages call this computer
 log = logging.getLogger("agentbridge")
 config.load_env()
 APP_SECRET = os.environ.get("WHATSAPP_APP_SECRET", "")
@@ -733,9 +733,20 @@ def watch_command(command, rest):
 # PIN message is deleted from the chat, and phone turns in that session skip the block list
 # (except policy.NEVER_UNLOCKED) until /lock or the time runs out.
 
-PIN_WAIT = {}           # {"session", "minutes", "t"} while the bot waits for the PIN
+PIN_WAIT = {}           # {"session", "minutes", "t"} or {"start": (agent, folder), "t"} while the bot waits for the PIN
 PIN_TRIES, PIN_PAUSE = 3, 15 * 60
 LOCK_NOTICE = set()     # sessions whose unlock we already announced as active
+
+
+def pin_blocked():
+    """Why the PIN cannot be asked for now (no PIN, too many wrong ones), or None."""
+    if not os.path.exists(policy.pin_path(RUN_DIR)):
+        return f"No PIN is set. Set one at the {MACHINE} first: agb pin"
+    if kv_get("pin_disabled") == "1":
+        return f"PIN actions are switched off after too many wrong PINs. Run  agb pin  at the {MACHINE} to turn them back on."
+    if time.time() < float(kv_get("pin_paused_until", "0") or 0):
+        return "Too many wrong PINs: PIN actions are paused for a while. Try again later."
+    return None
 
 
 def unlock_command(command, rest):
@@ -745,17 +756,15 @@ def unlock_command(command, rest):
         targets = tmuxctl.names() if target == "all" else [target] if target else []
         closed = [t for t in targets if relock(t)]
         return "🔒 Locked " + ", ".join(closed) + "." if closed else "Nothing was unlocked."
-    if not os.path.exists(policy.pin_path(RUN_DIR)):
-        return f"No PIN is set. Set one at the {MACHINE} first: agb pin"
-    if kv_get("pin_disabled") == "1":
-        return f"Unlock is switched off after too many wrong PINs. Run  agb pin  at the {MACHINE} to turn it back on."
-    if time.time() < float(kv_get("pin_paused_until", "0") or 0):
-        return "Too many wrong PINs: unlock is paused for a while. Try again later."
+    blocked = pin_blocked()
+    if blocked:
+        return blocked
     target = words[0] if words and not words[0].isdigit() else active_session()
     minutes = next((int(w) for w in words if w.isdigit()), 15)
     if not target or target not in tmuxctl.shared_names():
         return f"No session {target or '(none given)'}. /list shows them."
     minutes = max(1, min(minutes, policy.UNLOCK_MAX_MIN))
+    PIN_WAIT.clear()
     PIN_WAIT.update(session=target, minutes=minutes, t=time.time())
     return (f"🔑 Send your PIN to unlock {target} for {minutes} min. "
             "The message is deleted right away. (Waiting 2 min.)")
@@ -787,8 +796,9 @@ async def take_pin(client, message, text):
             return True
         return False
     await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=message.get("message_id"))
-    session, minutes = PIN_WAIT["session"], PIN_WAIT["minutes"]
+    wait = dict(PIN_WAIT)
     PIN_WAIT.clear()
+    what = "started" if wait.get("start") else "unlocked"
     if not policy.pin_ok(RUN_DIR, text.strip()):
         fails = int(kv_get("pin_fails", "0") or 0) + 1
         kv_set("pin_fails", fails)
@@ -799,10 +809,15 @@ async def take_pin(client, message, text):
             kv_set("pin_paused_until", time.time() + PIN_PAUSE)
             say(f"Wrong PIN ({fails}). Unlock is paused for {PIN_PAUSE // 60} min.")
         else:
-            say(f"Wrong PIN ({fails}). Nothing was unlocked.")
+            say(f"Wrong PIN ({fails}). Nothing was {what}.")
         log.warning("wrong unlock PIN (%s)", fails)
         return True
     kv_set("pin_fails", "0")
+    if wait.get("start"):
+        log.warning("session start from the phone approved by PIN")
+        asyncio.create_task(start_session(*wait["start"]))
+        return True
+    session, minutes = wait["session"], wait["minutes"]
     path = policy.unlock_path(RUN_DIR, session)
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     with open(path, "w") as f:
@@ -889,10 +904,310 @@ async def update_board(client, force_new=False):
                       disable_notification=True)
 
 
+BOX_ONLY = re.compile(r"[\s\u2500-\u257f\u2580-\u259f_\-=]*")  # box drawing, blocks, rules
+
+
+def screen_for_phone(screen):
+    """A terminal screen for /log: no lines that are only borders (input boxes draw full-width
+    rules), and no runs of blank lines."""
+    out = []
+    for line in screen.splitlines():
+        if BOX_ONLY.fullmatch(line):  # blank or border: at most one blank line in a row
+            if out and out[-1]:
+                out.append("")
+            continue
+        out.append(line.rstrip())
+    return "\n".join(out).strip()
+
+
+# ---- /end: close a session from the phone ---------------------------------------
+
+ENDING = {}  # token -> {"name", "t"}: an /end waiting for its confirm tap
+END_TTL = 120
+RESUME_HINT = {"claude": "claude --resume", "codex": "codex resume"}
+
+
+def end_command(name):
+    """/end [name]: ask to close a session (the agent and its terminal). Nothing happens until
+    the End button is tapped, so a stray /exit cannot throw away work."""
+    live = tmuxctl.shared_names()
+    words = name.split()
+    now = len(words) == 2 and words[1] == "now"  # WhatsApp has no buttons: typed confirmation
+    name = (words[0] if words else "") or active_session() or ""
+    if not name:
+        return say("Which session? /end <name>  (/list shows them)")
+    if name not in live:
+        return say(f"No session {name}.")
+    for old in [k for k, v in ENDING.items() if time.time() - v["t"] > END_TTL]:
+        ENDING.pop(old, None)
+    token = secrets.token_hex(2)
+    ENDING[token] = {"name": name, "t": time.time()}
+    if now and TRANSPORT != "telegram":
+        return asyncio.create_task(_end_now(token))
+    agent, state = tmuxctl.agent(name), tmuxctl.state(name)
+    busy = "\nIt is working right now: that work stops." if state not in ("idle", "gone") else ""
+    resume = RESUME_HINT.get(agent)
+    later = f"\nThe conversation is kept: at the {MACHINE}, {resume} in its folder brings it back." if resume else ""
+    if TRANSPORT != "telegram":
+        return say(f"[{name}] End this {agent} session? The agent quits and its terminal closes.{busy}{later}"
+                   f"\nTo confirm, send: /end {name} now")
+    return say(f"[{name}] End this {agent} session? The agent quits and its terminal closes.{busy}{later}",
+               buttons=[[{"text": f"⏹ End {name}", "callback_data": f"z:{token}:e"},
+                         {"text": "✖ Keep it", "callback_data": f"z:{token}:c"}]])
+
+
+async def _end_now(token):
+    say(await end_tap(token, "e"))
+
+
+async def end_tap(token, choice):
+    entry = ENDING.pop(token, None)
+    if not entry or time.time() - entry["t"] > END_TTL:
+        return "This question expired. Send /end again."
+    name = entry["name"]
+    if choice == "c":
+        return f"Kept {name}."
+    if name not in tmuxctl.shared_names():
+        return f"{name} is already gone."
+    try:
+        await asyncio.to_thread(tmuxctl.kill, name)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("ending %s failed: %s", name, exc)
+        return f"Could not end {name}: {exc}"
+    STARTING.pop(name, None)
+    if kv_get("active") == name:
+        kv_set("active", "")
+    log.info("session %s ended from the phone", name)
+    return f"Ended {name}."
+
+
+# ---- /new: start a session from the phone -------------------------------------
+
+AGENT_NAMES = {"claude": "Claude", "codex": "Codex", "agy": "agy (Antigravity)"}
+PICKERS = {}   # id -> {"path", "dirs", "page", "agent"}: one folder browser or agent picker message
+STARTING = {}  # session name -> deadline: only a session the phone just started may get "Enter"
+NAME_WAIT = {}  # {"pid", "t"} while the bot waits for a new folder's name (➕ New folder)
+PAGE = 20
+NAME_WAIT_SECS = 120
+
+
+def drives():
+    import string
+    return [f"{letter}:\\" for letter in string.ascii_uppercase if os.path.isdir(f"{letter}:\\")]
+
+
+def list_dirs(path):
+    """Folder names in path (hidden ones left out), or the drive list on Windows for ""."""
+    if not path:
+        return drives()
+    with os.scandir(path) as entries:
+        names = [e.name for e in entries if not e.name.startswith((".", "$"))
+                 and e.is_dir(follow_symlinks=True)]
+    return sorted(names, key=str.lower)
+
+
+def parent(path):
+    up = os.path.dirname(path.rstrip("\\/")) if path else ""
+    if sys.platform == "win32" and path and os.path.splitdrive(path)[1] in ("\\", "/", ""):
+        return ""  # above C:\ comes the drive list
+    return up or path
+
+
+def can_make_folder_in(path):
+    """New folders from the phone: only inside the home folder, never in AgentBridge's own."""
+    if not path:
+        return False
+    from . import cli
+    real, home = os.path.realpath(path), os.path.realpath(os.path.expanduser("~"))
+    try:
+        inside = os.path.commonpath([real, home]) == home
+    except ValueError:  # other drive on Windows
+        inside = False
+    return inside and not cli.inside_bridge(real)
+
+
+def folder_name_problem(name):
+    if not name or len(name) > 100:
+        return "Use a name of 1 to 100 characters."
+    if name.startswith(".") or any(c in name for c in '/\\\0<>:"|?*') or name != name.strip():
+        return "Use a plain name: no / \\ : * ? \" < > |, no leading dot or spaces around it."
+    return None
+
+
+def new_picker(path, agent=None):
+    for old in list(PICKERS)[:-5]:  # keep the last few, so old buttons say "expired"
+        PICKERS.pop(old, None)
+    pid = secrets.token_hex(2)
+    PICKERS[pid] = {"path": path, "dirs": [], "page": 0, "agent": agent}
+    return pid
+
+
+def picker_view(pid):
+    """(text, keyboard) of a picker: folders to open, or the agent choice once a folder is chosen."""
+    p = PICKERS[pid]
+    shown = p["path"] or "Drives"
+    if p.get("choosing"):
+        rows = [[{"text": label, "callback_data": f"f:{pid}:a:{name}"}] for name, label in AGENT_NAMES.items()]
+        rows.append([{"text": "◀ Back", "callback_data": f"f:{pid}:back"}])
+        return f"📂 {shown}\nWhich agent should start here?", rows
+    try:
+        p["dirs"] = list_dirs(p["path"])
+        problem = ""
+    except OSError as exc:
+        p["dirs"], problem = [], f"\n(Cannot open this folder: {exc.strerror or exc})"
+    pages = max(1, -(-len(p["dirs"]) // PAGE))
+    p["page"] = min(p["page"], pages - 1)
+    first = p["page"] * PAGE
+    buttons = [{"text": ("💽 " if not p["path"] else "📁 ") + (name if len(name) <= 28 else name[:27] + "…"),
+                "callback_data": f"f:{pid}:d{first + i}"} for i, name in enumerate(p["dirs"][first:first + PAGE])]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    nav = []
+    if p["path"] and parent(p["path"]) != p["path"]:
+        nav.append({"text": "⬆ Up", "callback_data": f"f:{pid}:up"})
+    if p["page"] > 0:
+        nav.append({"text": "◀ Prev", "callback_data": f"f:{pid}:p{p['page'] - 1}"})
+    if p["page"] < pages - 1:
+        nav.append({"text": "More ▶", "callback_data": f"f:{pid}:p{p['page'] + 1}"})
+    if nav:
+        rows.append(nav)
+    if p["path"]:
+        last = [{"text": "✅ Use this folder", "callback_data": f"f:{pid}:use"}]
+        if can_make_folder_in(p["path"]):
+            last.append({"text": "➕ New folder", "callback_data": f"f:{pid}:mk"})
+        rows.append(last)
+    count = f"{len(p['dirs'])} folders" + (f", page {p['page'] + 1}/{pages}" if pages > 1 else "")
+    return f"📂 {shown}\n{count}. Tap a folder to open it, use this one, or make a new one.{problem}", rows
+
+
+def picker_tap(pid, op):
+    """A button on a picker. Returns (toast, start) where start is (agent, folder) to begin a session."""
+    p = PICKERS.get(pid)
+    if not p:
+        return "This picker expired. Send /new again.", None
+    if op == "up":
+        p.update(path=parent(p["path"]), page=0)
+    elif op == "back":
+        p["choosing"] = False
+    elif op == "mk" and can_make_folder_in(p["path"]):
+        NAME_WAIT.clear()
+        NAME_WAIT.update(pid=pid, t=time.time())
+        say(f"📁 Send the new folder's name. It is made in {p['path']}. (Waiting 2 min; a /command cancels.)")
+        return "Send the folder name", None
+    elif op == "use":
+        if p["agent"]:
+            return "", (p["agent"], p["path"])
+        p["choosing"] = True
+    elif op.startswith("a:") and op[2:] in AGENT_NAMES and p.get("choosing"):
+        return "", (op[2:], p["path"])
+    elif re.fullmatch(r"p\d+", op):
+        p["page"] = int(op[1:])
+    elif re.fullmatch(r"d\d+", op) and int(op[1:]) < len(p["dirs"]):
+        name = p["dirs"][int(op[1:])]
+        p.update(path=name if not p["path"] else os.path.join(p["path"], name), page=0)
+    else:
+        return "That button is out of date.", None
+    return "", None
+
+
+def new_command(rest):
+    """/new  -> folder browser.  /new <folder> [claude|codex|agy]  -> start (or ask which agent)."""
+    words = rest.split()
+    agent = None
+    if words and words[-1].lower() in AGENT_NAMES:
+        agent = words.pop().lower()
+    elif words and words[0].lower() in AGENT_NAMES:
+        agent = words.pop(0).lower()
+    folder = " ".join(words)
+    if not folder:
+        start = "" if sys.platform == "win32" else os.path.expanduser("~")
+        pid = new_picker(start, agent)
+        text, rows = picker_view(pid)
+        return say(text, buttons=rows)
+    folder = os.path.expanduser(folder)
+    if not os.path.isabs(folder):
+        folder = os.path.join(os.path.expanduser("~"), folder)
+    if not os.path.isdir(folder):
+        return say(f"No such folder: {folder}\nSend /new alone to pick one by tapping.")
+    if agent:
+        return ask_pin_to_start(agent, os.path.realpath(folder))
+    pid = new_picker(os.path.realpath(folder))
+    PICKERS[pid]["choosing"] = True
+    text, rows = picker_view(pid)
+    return say(text, buttons=rows)
+
+
+def ask_pin_to_start(agent, folder):
+    """Starting a session from the phone always needs the PIN (deleted from the chat at once)."""
+    from . import cli
+    problem = cli.phone_folder_problem(folder)
+    if problem:
+        return say(problem)
+    blocked = pin_blocked()
+    if blocked:
+        return say(blocked.replace("PIN actions", "Starting sessions").replace(
+            "first: agb pin", "first (starting a session from the phone needs it): agb pin"))
+    PIN_WAIT.clear()
+    PIN_WAIT.update(start=(agent, folder), t=time.time())
+    say(f"🔑 Send your PIN to start {AGENT_NAMES[agent]} in {folder}. "
+        "The message is deleted right away. (Waiting 2 min.)")
+
+
+async def start_session(agent, folder):
+    from . import cli  # lazy: cli imports the bridge for `agb bridge`
+    note(f"Starting {AGENT_NAMES[agent]} in {folder}…")
+    try:
+        name, error = await asyncio.to_thread(cli.start_for_phone, agent, folder)
+    except Exception as exc:  # a task's error would otherwise vanish silently
+        log.exception("starting a session from the phone failed")
+        return say(f"Could not start the session: {type(exc).__name__}: {exc}")
+    if error:
+        return say(error)
+    kv_set("active", name)
+    STARTING[name] = time.time() + 600
+    await wait_ready(name)
+
+
+async def wait_ready(name):
+    """Tell the phone when the new session can take a message, or show what it is asking."""
+    for _ in range(40):
+        await asyncio.sleep(0.5)
+        state = tmuxctl.state(name)
+        if state == "gone":
+            STARTING.pop(name, None)
+            return say(f"[{name}] The session ended right after starting.")
+        if state == "idle":
+            STARTING.pop(name, None)
+            return say(f"[{name}] Ready: {tmuxctl.agent(name)}. It is now the active session: "
+                       "type your task.")
+        screen = tmuxctl.capture(name, 0)
+        if "trust" in screen.lower():
+            lines = [l for l in screen.strip().splitlines() if l.strip()][-14:]
+            return say(f"[{name}] It asks whether to trust this folder:\n" + "\n".join(lines),
+                       buttons=[[{"text": "✅ Trust (Enter)", "callback_data": f"e:{name}"},
+                                 {"text": "✖ Cancel", "callback_data": f"k:{name}"}]])
+    return say(f"[{name}] Started, now {tmuxctl.state(name)}. /log shows its screen.")
+
+
+async def starting_tap(action, name):
+    """Enter or Cancel on a session the phone just started (the trust question)."""
+    if STARTING.get(name, 0) < time.time() or name not in tmuxctl.names():
+        return "Only for a session that is still starting."
+    if action == "k":
+        STARTING.pop(name, None)
+        await asyncio.to_thread(tmuxctl.kill, name)
+        return f"{name} closed."
+    await asyncio.to_thread(tmuxctl.press_enter, name)
+    asyncio.create_task(wait_ready(name))
+    return "Enter sent."
+
+
 # ---- WhatsApp commands ------------------------------------------------------
 
 HELP = """/list  sessions
+/new  start a session: tap through folders (or ➕ New folder), then pick the agent
+/new <folder> [claude|codex|agy]  start one directly (folder from your home, ~ works)
 /use <name>  pick the active session
+/end [name]  close a session (the agent quits; asks first). /exit works too
 /watch <name>|all  get that session's replies here
 /unwatch <name>|all  stop them; /watching  shows what is watched
 /unlock <name> [min]  with your PIN: allow blocked actions (max 60 min)
@@ -959,7 +1274,46 @@ async def send_prompt(session, text, confirmation):
         warn_send(session, "idle", f"terminal send failed ({type(exc).__name__})")
         return say(f"[{session}] Could not confirm the send. Check the session before retrying.")
     note(f"[{session}] {confirmation}")
+    asyncio.create_task(check_hooks_heard(session, time.time()))
     return True
+
+
+HOOK_CHECK_SECS = float(os.environ.get("AB_HOOK_CHECK_SECS", "30"))
+HOOKS_WARNED = set()  # sessions already told about (cleared when one reports again)
+HOOK_FIX = {
+    "codex": "Codex runs AgentBridge's hooks only after you trust them once. At the {machine}, in that "
+             "session: type /hooks and trust them (or answer \"Trust all\" when Codex asks at start).",
+    "claude": "Its hooks are not reaching the bridge. At the {machine}: agb status, then agb logs.",
+    "agy": "Its plugin is not reaching the bridge. At the {machine}: agb agy-setup, then start it again.",
+}
+
+
+def last_hook_time(session):
+    row = DB.execute("select last_t from sessions where name=?", (session,)).fetchone()
+    return row["last_t"] if row and row["last_t"] else 0
+
+
+async def check_hooks_heard(session, sent_at):
+    """A prompt went in from the phone, so the agent's prompt hook should report within seconds.
+    Silence means its hooks do not run (Codex: never trusted), and replies and approvals will
+    never reach the phone: say so once, instead of a bare "Sent." and nothing after it."""
+    await asyncio.sleep(HOOK_CHECK_SECS)
+    if last_hook_time(session) >= sent_at - 1:
+        HOOKS_WARNED.discard(session)
+        return
+    if session in HOOKS_WARNED or session not in tmuxctl.shared_names():
+        return
+    HOOKS_WARNED.add(session)
+    agent = tmuxctl.agent(session)
+    log.warning("no hook event from %s (%s) %.0fs after a phone prompt", session, agent, HOOK_CHECK_SECS)
+    fix = HOOK_FIX.get(agent, HOOK_FIX["claude"]).format(machine=MACHINE)
+    say(f"[{session}] ⚠ No word back from {agent}: your message went in, but its replies and "
+        f"approvals will not reach this chat.\n{fix}")
+    try:
+        tmuxctl.show_message(session, "AgentBridge: hooks not running here, the phone gets no replies. "
+                             + ("Type /hooks and trust them." if agent == "codex" else "See: agb logs"))
+    except Exception:
+        pass
 
 
 async def handle_text(text, target=None):
@@ -987,6 +1341,10 @@ async def handle_text(text, target=None):
                      "callback_data": ("x:" if watching(n) else "w:") + n}] for n in live]
         return say("\n".join(lines) or f"No sessions. Start one at the {MACHINE} with: agb new <name> <dir>",
                    buttons=buttons or None)
+    if command == "/new":
+        if TRANSPORT != "telegram":
+            return say("/new works on Telegram only.")
+        return new_command(rest)
     if command == "/board":
         kv_set("board_text", "")
         asyncio.create_task(fresh_board())
@@ -995,6 +1353,8 @@ async def handle_text(text, target=None):
         return say(unlock_command(command, rest.lower()))
     if command in ("/watch", "/unwatch", "/watching"):
         return say(watch_command(command, rest.lower()))
+    if command in ("/end", "/exit"):
+        return end_command(rest.lower())
     if command == "/use":
         if rest not in tmuxctl.shared_names():
             return say(f"No session {rest or '(none given)'}.")
@@ -1020,7 +1380,7 @@ async def handle_text(text, target=None):
         return say(f"[{session}] {tmuxctl.state(session)}, {tmuxctl.mode(session)}{last}")
     if command == "/log":
         lines = min(int(rest), 200) if rest.isdigit() else 30
-        return say(f"[{session}]\n{tail(tmuxctl.capture(session, lines).strip(), LOG_CAP)}")
+        return say(f"[{session}]\n{tail(screen_for_phone(tmuxctl.capture(session, lines)), LOG_CAP)}")
     if command == "/stop":
         tmuxctl.escape(session)
         await asyncio.sleep(1.5)
@@ -1079,7 +1439,8 @@ def note_status(status):
 
 PAIR = {"code": None, "fails": 0}
 STALE = {"count": 0}
-TG_COMMANDS = [("help", "commands"), ("list", "sessions"), ("use", "pick the active session"),
+TG_COMMANDS = [("help", "commands"), ("list", "sessions"), ("new", "start a session"), ("use", "pick the active session"),
+               ("end", "close a session (asks first)"),
                ("status", "active session state"), ("log", "last terminal lines"),
                ("stop", "press Esc"), ("mode", "auto or manual"), ("queue", "deliver when idle"),
                ("watch", "get a session's replies (or: all)"), ("unwatch", "stop them (or: all)"),
@@ -1091,9 +1452,21 @@ def pair_code_path():
     return os.path.join(RUN_DIR, "pair_code")
 
 
-def new_pair_code():
-    """Shown only on the Mac (log + run/pair_code), so only someone at the Mac can pair."""
-    PAIR["code"] = f"{secrets.randbelow(10 ** 6):06d}"
+PAIR_CODE_REUSE = 3600  # a restart within this time keeps the code already shown (setup restarts the bridge)
+
+
+def new_pair_code(reuse=False):
+    """Shown only on the Mac (log + run/pair_code), so only someone at the Mac can pair.
+    reuse: at start-up keep a recent code, so a restart does not invalidate the code on screen."""
+    code = None
+    if reuse:
+        try:
+            if os.path.getmtime(pair_code_path()) > time.time() - PAIR_CODE_REUSE:
+                with open(pair_code_path()) as f:
+                    code = f.read().strip()
+        except OSError:
+            pass
+    PAIR["code"] = code if code and re.fullmatch(r"\d{6}", code) else f"{secrets.randbelow(10 ** 6):06d}"
     fd = os.open(pair_code_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(PAIR["code"])
@@ -1169,6 +1542,36 @@ async def handle_tg_callback(client, q):
             await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
                           text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
         return
+    fm = re.fullmatch(r"([0-9a-f]{4}):(up|back|use|mk|p\d+|d\d+|a:[a-z]+)", arg) if action == "f" else None
+    if fm:
+        toast, start = picker_tap(fm[1], fm[2])
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], **({"text": toast} if toast else {}))
+        if start:
+            PICKERS.pop(fm[1], None)
+            if message.get("message_id"):
+                await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                              text=f"📂 {start[1]}\n→ {AGENT_NAMES[start[0]]}")
+            ask_pin_to_start(*start)
+        elif fm[1] in PICKERS and message.get("message_id"):
+            text, rows = picker_view(fm[1])
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=text, reply_markup={"inline_keyboard": rows})
+        return
+    if action in ("e", "k") and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", arg):
+        toast = await starting_tap(action, arg)
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast)
+        if message.get("message_id"):
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=(message.get("text", "") + f"\n\n→ {toast}")[:4096])
+        return
+    zm = re.fullmatch(r"([0-9a-f]{4}):([ec])", arg) if action == "z" else None
+    if zm:
+        toast = await end_tap(zm[1], zm[2])
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast)
+        if message.get("message_id"):
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=(message.get("text", "") + f"\n\n→ {toast}")[:4096])
+        return
     await tg_call(client, "answerCallbackQuery", callback_query_id=q.get("id"))
     if action == "u" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", arg):
         await handle_text(f"/use {arg}")
@@ -1203,6 +1606,34 @@ def quiz_tap(quiz_id, qi, choice):
         return {"toast": "", "keyboard": quiz_keyboard(quiz_id, qi)}
     answer = options[oi].get("label", "")
     return {"toast": record_answer(quiz_id, answer), "done": answer}
+
+
+def take_folder_name(text):
+    """The name after ➕ New folder: make it and open it in a fresh browser. True if used."""
+    if not NAME_WAIT:
+        return False
+    pid, t = NAME_WAIT.get("pid"), NAME_WAIT.get("t", 0)
+    NAME_WAIT.clear()
+    if text.startswith("/") or time.time() - t > NAME_WAIT_SECS or pid not in PICKERS:
+        return False  # a command, too late, or the browser is gone: handle the text normally
+    p = PICKERS[pid]
+    problem = folder_name_problem(text)
+    if problem or not can_make_folder_in(p["path"]):
+        say(problem or "New folders can only be made inside your home folder.")
+        return True
+    path = os.path.join(p["path"], text)
+    try:
+        os.mkdir(path)
+        made = "Made"
+    except FileExistsError:
+        made = "Already there:"
+    except OSError as exc:
+        say(f"Could not make {path}: {exc.strerror or exc}")
+        return True
+    new = new_picker(path, p["agent"])
+    view, rows = picker_view(new)
+    say(f"{made} {path}\n{view}", buttons=rows)
+    return True
 
 
 def take_typed_answer(text):
@@ -1439,6 +1870,8 @@ async def handle_tg_update(client, update):
         text = "/help"
     if await take_pin(client, message, text):
         return
+    if take_folder_name(text):
+        return
     if take_typed_answer(text):
         return
     if ATTACH.get("paths") and not text.startswith("/"):
@@ -1547,7 +1980,7 @@ def setup():
     if TRANSPORT == "telegram":
         required = (("TELEGRAM_BOT_TOKEN", TG_TOKEN),)
         if not tg_chat():
-            new_pair_code()
+            new_pair_code(reuse=True)
         elif os.path.exists(pair_code_path()):
             os.remove(pair_code_path())
     else:

@@ -16,6 +16,20 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  -> {detail}"), flush=True)
 
 
+if sys.platform != "darwin":
+    # No macOS Keychain (Linux): the token goes to config.env, readable only by the user.
+    TOKEN = "1234567890:AA" + secrets.token_urlsafe(26).replace("-", "x")[:33]
+    check("no Keychain here: token kept in config.env", config.set_token(TOKEN) == "config")
+    check("read back", config.get_token() == TOKEN)
+    check("config.env readable only by the user (600)", oct(os.stat(config.CONFIG_FILE).st_mode & 0o777) == "0o600",
+          oct(os.stat(config.CONFIG_FILE).st_mode))
+    check("status says config.env", config.token_location() == "config.env", config.token_location())
+    config.delete_token()
+    check("delete removes it", config.get_token() == "" and config.token_location() is None)
+    bad = [n for n, ok in RESULTS if not ok]
+    print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
+    sys.exit(1 if bad else 0)
+
 TOKEN = "1234567890:AA" + secrets.token_urlsafe(26).replace("-", "x")[:33]
 try:
     where = config.set_token(TOKEN)

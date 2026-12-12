@@ -353,7 +353,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
   <div class="hero">
     <div class="wrap">
       <div>
-        <p class="eyebrow">Open source · macOS · Windows preview · v0.2.0</p>
+        <p class="eyebrow">Open source · macOS · Linux · Windows preview · v0.3.0</p>
         <h1 style="margin-top:14px">Your coding agents, <em>in your pocket.</em><span class="caret" aria-hidden="true"></span></h1>
         <p class="lede">AgentBridge connects the Claude Code, Codex and agy sessions running on your Mac to a private Telegram chat. Approve a command, answer a question, or send the next prompt from your phone. The work keeps running on your Mac, in the same terminal you left.</p>
         <div class="agents" aria-label="Supported agents"><span>claude</span><span>codex</span><span>agy</span></div>
@@ -514,11 +514,13 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
       <div class="head">
         <p class="eyebrow">Get started</p>
         <h2>Install in three commands</h2>
-        <p class="lede">You need a Mac, Homebrew, a Telegram account and at least one agent CLI. Setup takes about five minutes.</p>
+        <p class="lede">You need a Mac with Homebrew, a Linux computer with systemd, or a Windows PC (preview), plus a Telegram account and at least one agent CLI. Setup takes about five minutes.</p>
       </div>
       <div class="tabs" role="tablist" aria-label="Install method">
         <button role="tab" id="tab-brew" aria-selected="true" aria-controls="pane-brew">Homebrew</button>
         <button role="tab" id="tab-pipx" aria-selected="false" aria-controls="pane-pipx">pipx (PyPI)</button>
+        <button role="tab" id="tab-linux" aria-selected="false" aria-controls="pane-linux">Linux</button>
+        <button role="tab" id="tab-npm" aria-selected="false" aria-controls="pane-npm">npm</button>
         <button role="tab" id="tab-win" aria-selected="false" aria-controls="pane-win">Windows</button>
       </div>
       <div class="code" id="pane-brew" role="tabpanel" aria-labelledby="tab-brew">
@@ -533,12 +535,23 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
 <span class="p">$ </span>pipx install agentbridge-tg
 <span class="p">$ </span>agentbridge setup</pre>
       </div>
+      <div class="code" id="pane-linux" role="tabpanel" aria-labelledby="tab-linux" hidden>
+        <button class="copy" type="button">Copy</button>
+<pre><span class="p">$ </span>sudo apt install tmux pipx
+<span class="p">$ </span>pipx install agentbridge-tg
+<span class="p">$ </span>agentbridge setup</pre>
+      </div>
+      <div class="code" id="pane-npm" role="tabpanel" aria-labelledby="tab-npm" hidden>
+        <button class="copy" type="button">Copy</button>
+<pre><span class="p">$ </span>npm install -g agentbridge
+<span class="p">$ </span>agentbridge setup</pre>
+      </div>
       <div class="code" id="pane-win" role="tabpanel" aria-labelledby="tab-win" hidden>
         <button class="copy" type="button">Copy</button>
 <pre><span class="p">PS&gt; </span>pipx install agentbridge-tg
 <span class="p">PS&gt; </span>agentbridge setup</pre>
       </div>
-      <div class="req"><span>macOS, or Windows 10/11 (preview)</span><span>Python 3.10+</span><span>tmux (macOS only)</span><span>claude, codex or agy on your PATH</span><span>A Telegram account</span></div>
+      <div class="req"><span>macOS, Linux with systemd, or Windows 10/11 (preview)</span><span>Python 3.10+</span><span>tmux (macOS and Linux)</span><span>claude, codex or agy on your PATH</span><span>A Telegram account</span></div>
 
       <ol class="steps" aria-label="What agentbridge setup does">
         <li><div><h3>Check this Mac</h3><p>Setup looks for tmux (and offers to install it with Homebrew) and lists which agents it found.</p></div></li>
@@ -560,7 +573,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
       </div>
       <div class="guide">
         <div class="card"><h3>Start an agent</h3><p>With the aliases on, type <code>claude</code>, <code>codex</code> or <code>agy</code> as usual. The agent opens in a tmux session named after the folder, and the status bar shows the bridge switch.</p><p>Want a plain session? Run <code>command claude</code>. Subcommands, pipes and print or help flags also skip the bridge. Without aliases, <code>agb claude</code> starts one bridged.</p></div>
-        <div class="card"><h3>Talk from the phone</h3><ul><li><code>/list</code> shows shared sessions with buttons.</li><li><code>/use webapp</code> picks the session your messages go to.</li><li>Reply to a session's message to send to that session.</li><li><code>/log 50</code> shows the last 50 terminal lines; <code>/stop</code> sends Esc.</li><li><code>/help</code> lists everything. Long replies arrive as a <code>.md</code> file.</li></ul></div>
+        <div class="card"><h3>Talk from the phone</h3><ul><li><code>/list</code> shows shared sessions with buttons.</li><li><code>/new</code> starts a session in a folder you pick (PIN required); <code>/end</code> closes one.</li><li><code>/use webapp</code> picks the session your messages go to.</li><li>Reply to a session's message to send to that session.</li><li><code>/log 50</code> shows the last 50 terminal lines; <code>/stop</code> sends Esc.</li><li><code>/help</code> lists everything. Long replies arrive as a <code>.md</code> file.</li></ul></div>
         <div class="card"><h3>Approvals and questions</h3><p>Permission requests arrive with Allow and Deny and a short id. You can also type <code>y a12f</code> or <code>n a12f</code>. Claude's questions arrive as option buttons. Approving at the Mac updates the message on the phone.</p></div>
         <div class="card"><h3>Watch a session</h3><p>By default you only hear about turns you started from the phone, plus approvals and questions. <code>/watch webapp</code> (or <code>/watch all</code>) forwards the desk activity as well. <code>/watching</code> lists them.</p></div>
         <div class="card"><h3>Send photos and files</h3><p>Attach with a caption and it is sent with that text when the session is idle. Without a caption, it waits up to 10 minutes for your next message, or send <code>/send</code>.</p></div>
@@ -588,7 +601,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
             <tr><td><code>agb kill</code> <i>name</i></td><td>End a session.</td></tr>
             <tr><td><code>agb private</code> / <code>share</code></td><td>Hide a session from the phone, or show it again.</td></tr>
             <tr><td><code>agb token</code></td><td>Set or <code>--clear</code> the bot token.</td></tr>
-            <tr><td><code>agb pin</code></td><td>Set or <code>--clear</code> the unlock PIN.</td></tr>
+            <tr><td><code>agb pin</code></td><td>Set the PIN for <code>/new</code> and <code>/unlock</code>. Changing it asks for the current one; <code>--reset</code> if you forgot it. Your phone is told about every change.</td></tr>
             <tr><td><code>agb voice-setup</code></td><td>Install or <code>--remove</code> voice transcription.</td></tr>
             <tr><td><code>agb agy-setup</code></td><td>Install or <code>--remove</code> the agy plugin.</td></tr>
             <tr><td><code>agb claude</code> <i>[args]</i></td><td>Start an agent bridged (also <code>codex</code>, <code>agy</code>).</td></tr>
@@ -598,7 +611,9 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
         <div class="tbl"><h3>In Telegram</h3>
           <table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>
             <tr><td><code>/list</code></td><td>Shared sessions, with buttons.</td></tr>
+            <tr><td><code>/new</code> <i>[folder] [agent]</i></td><td>Start a new session from the phone: tap through folders (or make a new one), pick Claude, Codex or agy. Asks for your PIN first.</td></tr>
             <tr><td><code>/use</code> <i>name</i></td><td>Pick the session your messages go to.</td></tr>
+            <tr><td><code>/end</code> <i>[name]</i></td><td>Close a session (<code>/exit</code> works too). Asks first; the conversation can be resumed at the computer.</td></tr>
             <tr><td><code>/watch</code> <i>name|all</i></td><td>Also forward desk activity. <code>/unwatch</code> stops it.</td></tr>
             <tr><td><code>/watching</code></td><td>List watched sessions.</td></tr>
             <tr><td><code>/status</code></td><td>The active session's state and mode.</td></tr>
@@ -670,7 +685,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
         <details><summary>What happens when my Mac sleeps or the lid is closed?</summary><p>A sleeping Mac can't receive messages. On the charger the bridge keeps it awake (unless you choose <code>never</code>). On battery the Mac sleeps normally. Messages older than 5 minutes are skipped when it wakes, so resend anything important.</p></details>
         <details><summary>Can I still run an agent without the bridge?</summary><p>Yes. <code>command claude</code> runs the plain CLI. You can also hide a running session with <code>agb private</code>, or switch the whole bridge off with <code>agb off</code>.</p></details>
         <details><summary>Does it need Claude Code's skip-permissions mode?</summary><p>No. Approvals are the point: permission prompts come to your phone as buttons. Launches with permission-bypass flags pass straight through unbridged.</p></details>
-        <details><summary>Does it work on Windows or Linux?</summary><p>Windows 10 and 11 are supported as a preview. Install with <code>pipx install agentbridge-tg</code> in PowerShell; the package includes its own small session host (<code>abhost.exe</code>) in place of tmux, so nothing else is needed. Sessions start with <code>agb claude</code> or <code>agb codex</code>, and Ctrl+] detaches. The token goes in Windows Credential Manager and the bridge runs from Task Scheduler. The bottom bar works as on the Mac: click ON, OFF or private. Hold Shift while dragging to select text in the terminal. Linux is not supported yet.</p></details>
+        <details><summary>Does it work on Windows or Linux?</summary><p>Windows 10 and 11 are supported as a preview. Install with <code>pipx install agentbridge-tg</code> in PowerShell; the package includes its own small session host (<code>abhost.exe</code>) in place of tmux, so nothing else is needed. Sessions start with <code>agb claude</code> or <code>agb codex</code>, and Ctrl+] detaches. The token goes in Windows Credential Manager and the bridge runs from Task Scheduler. The bottom bar works as on the Mac: click ON, OFF or private. Hold Shift while dragging to select text in the terminal. On Linux (any distribution with systemd) install tmux and run <code>pipx install agentbridge-tg</code>. The bridge runs as a systemd user service that starts at login; to keep it running while logged out, run <code>sudo loginctl enable-linger $USER</code>. The token is kept in a config file only you can read, and keep-awake uses <code>systemd-inhibit</code>.</p></details>
         <details><summary>How do I uninstall it?</summary><p>Run <code>agb service uninstall</code>, <code>agb agy-setup --remove</code> and <code>agb voice-setup --remove</code> if you used them, and <code>agb token --clear</code>. Then <code>brew uninstall agentbridge</code> (or <code>pipx uninstall agentbridge-tg</code>) and <code>rm -rf ~/.agentbridge</code>. Remove the AgentBridge alias lines from <code>~/.zshrc</code> or <code>~/.bashrc</code>.</p></details>
       </div>
     </div>

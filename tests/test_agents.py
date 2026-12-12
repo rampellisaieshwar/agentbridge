@@ -89,9 +89,16 @@ check("codex command as list handled", policy.check("Bash", {"command": ["bash",
 print("--- screen states (fake panes on a private tmux server)")
 os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="ab-scr-")
 bindir = tempfile.mkdtemp(prefix="ab-bin-")
+# A process tmux reports as "codex"/"agy". macOS: a copy of sleep (re-signed, or macOS kills it).
+# Linux: coreutils may be one multicall binary that refuses an unknown name, so a symlink named
+# after the agent to Python (tmux reads argv[0] there) does the sleeping.
 for name in ("codex", "agy"):
-    shutil.copy("/bin/sleep", os.path.join(bindir, name))
-    subprocess.run(["codesign", "--force", "-s", "-", os.path.join(bindir, name)], capture_output=True)  # a copied system binary needs re-signing or macOS kills it
+    if sys.platform == "darwin":
+        shutil.copy("/bin/sleep", os.path.join(bindir, name))
+        subprocess.run(["codesign", "--force", "-s", "-", os.path.join(bindir, name)], capture_output=True)
+    else:
+        os.symlink(os.path.realpath(sys.executable), os.path.join(bindir, name))
+SLEEP_ARGS = "60" if sys.platform == "darwin" else "-c 'import time; time.sleep(60)'"
 SCREENS = {
     ("codex", "idle"): "› Ask Codex to do anything\n  GPT-6.1 Terra low · /p\n  ← for agents · ? for shortcuts",
     ("codex", "busy"): "• Working (2s • esc to interrupt)\n\n› Ask Codex to do anything\n  GPT-6.1 Terra low · /p\n  ← for agents · ? for shortcuts",
@@ -107,7 +114,7 @@ for (agent, want), screen in SCREENS.items():
     sess = f"ab-s{agent}{want}"
     f = os.path.join(bindir, f"{agent}-{want}.txt"); open(f, "w").write(screen + "\n")
     subprocess.run(["tmux", "new-session", "-d", "-s", sess, "-x", "120", "-y", "20",
-                    f"clear; cat {f}; exec {bindir}/{agent} 60"])
+                    f"clear; cat {f}; exec {bindir}/{agent} {SLEEP_ARGS}"])
     time.sleep(0.4)
     tmuxctl.set_agent(sess[3:], agent)
     got = tmuxctl.state(sess[3:])

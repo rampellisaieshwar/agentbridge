@@ -112,7 +112,8 @@ def pre_tool(session, payload, agy=False):
             return
     except Exception:
         pass
-    machine = "PC" if sys.platform == "win32" else "Mac"
+    from agentbridge import config
+    machine = config.MACHINE
     deny_tool(f"Blocked by AgentBridge remote policy: {reason}. This request came from the user's "
               f"phone. Do not retry or work around it now; tell the user to do it at the {machine}. "
               f"This block applies only to phone requests: if the user later asks again by typing "

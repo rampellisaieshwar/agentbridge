@@ -50,16 +50,20 @@ if os.path.exists(T + "/args"):
 env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "AGENTBRIDGE_SESSION")}
 env.update(AB_CLAUDE_BIN=fake, AB_RUN_DIR=T + "/run")
 subprocess.run(["tmux", "kill-session", "-t", "=ab-proj-dir"], capture_output=True)
-p = subprocess.Popen(["script", "-q", "/dev/null", ROOT + "/.venv/bin/agentbridge", "claude", "-r", "--model", "haiku"],
+cmd = [ROOT + "/.venv/bin/agentbridge", "claude", "-r", "--model", "haiku"]
+import shlex  # script(1): BSD/macOS takes the command after the file, util-linux wants -c "command"
+pty = ["script", "-q", "/dev/null", *cmd] if sys.platform == "darwin" else ["script", "-q", "-c", shlex.join(cmd), "/dev/null"]
+p = subprocess.Popen(pty,
                      cwd=T + "/proj dir", env=env, stdin=subprocess.PIPE,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     stdout=open(T + "/pty.out", "wb"), stderr=subprocess.STDOUT)  # what the terminal showed
 for _ in range(30):
     if os.path.exists(T + "/args"):
         break
     time.sleep(0.2)
 args = open(T + "/args").read() if os.path.exists(T + "/args") else ""
 live = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True).stdout
-check("tmux session named after the folder", "ab-proj-dir" in live.split(), live)
+check("tmux session named after the folder", "ab-proj-dir" in live.split(),
+      f"sessions={live!r} terminal={open(T + '/pty.out', errors='replace').read()[-400:]!r}")
 check("claude got --settings with the rendered hooks", f"--settings {T}/run/claude-hooks.json" in args, args)
 check("user's args passed through unchanged", args.split("hooks.json", 1)[-1].startswith(" -r --model haiku"), args)
 check("no permission mode forced", "--permission-mode" not in args, args)
@@ -87,7 +91,12 @@ check("private: private is green", lit(right, "private") == P, right)
 check("private session not shared", ab.tmuxctl.shared_names() == [] and ab.tmuxctl.names() == ["st"])
 check("each switch is its own click area", all(f"range=user|{r}" in opt("status-left") + right
                                                 for r in ("on", "off", "private")))
-keys = subprocess.run(["tmux", "list-keys", "-T", "root", "MouseDown1Status"], capture_output=True, text=True).stdout
+def status_click_keys():
+    """The MouseDown1Status binding. Read from the whole root table: tmux 3.7 prints nothing for
+    `list-keys -T root MouseDown1Status`."""
+    out = subprocess.run(["tmux", "list-keys", "-T", "root"], capture_output=True, text=True).stdout
+    return "\n".join(line for line in out.splitlines() if " MouseDown1Status " in line)
+keys = status_click_keys()
 check("click runs ab click <range> <session>, only in ab- sessions",
       "/x/ab click '#{mouse_status_range}' '#{session_name}'" in keys and "ab-*" in keys, keys)
 check("other tmux sessions keep normal click", "select-window -t =" in keys, keys)
@@ -97,7 +106,7 @@ SPACED = "/usr/bin:/bin:/x/Library/Application Support/Code/bin:/y/Visual Studio
 real_path = os.environ["PATH"]; os.environ["PATH"] = SPACED + ":" + real_path
 ab.tmuxctl.style_all(True, ab.CLICK)
 os.environ["PATH"] = real_path
-keys = subprocess.run(["tmux", "list-keys", "-T", "root", "MouseDown1Status"], capture_output=True, text=True).stdout
+keys = status_click_keys()
 check("click binding has no PATH / $ expansion in it", "Application Support" not in keys and "PATH=" not in keys, keys)
 subprocess.run(["tmux", "set-environment", "-g", "PATH", SPACED])
 was = ab.tmuxctl.is_private("st")
