@@ -1,5 +1,9 @@
 # AgentBridge
 
+[![npm](https://img.shields.io/npm/v/agentbridge-tg?label=npm&color=cb3837)](https://www.npmjs.com/package/agentbridge-tg)
+[![PyPI](https://img.shields.io/pypi/v/agentbridge-tg?label=PyPI&color=3775a9)](https://pypi.org/project/agentbridge-tg/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Website: https://rampellisaieshwar.github.io/agentbridge/
 
 AgentBridge lets you reach Claude Code (`claude`), Codex (`codex`), and Antigravity CLI (`agy`) sessions running on your Mac, Linux computer or Windows PC (preview) from Telegram.
