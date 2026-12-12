@@ -34,7 +34,7 @@ agentbridge setup
 Or from npm (macOS, Linux or Windows; needs Python 3.10+, and tmux on macOS and Linux). The npm package installs `agentbridge-tg` into its own Python environment on first run:
 
 ```sh
-npm install -g agentbridge
+npm install -g agentbridge-tg
 agentbridge setup
 ```
 
@@ -46,7 +46,7 @@ Any distribution with systemd (Ubuntu, Debian, Fedora, Arch, ...). Install tmux 
 
 ```sh
 sudo apt install tmux pipx        # Fedora: sudo dnf install tmux pipx · Arch: sudo pacman -S tmux python-pipx
-pipx install agentbridge-tg       # or: npm install -g agentbridge
+pipx install agentbridge-tg       # or: npm install -g agentbridge-tg
 agentbridge setup
 ```
 

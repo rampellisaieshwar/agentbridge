@@ -1,5 +1,5 @@
 {
-  "name": "agentbridge",
+  "name": "agentbridge-tg",
   "version": "0.3.0",
   "description": "Reach Claude Code, Codex and agy sessions on your computer from Telegram (npm installer for the agentbridge-tg Python package)",
   "keywords": ["claude-code", "codex", "telegram", "agents", "tmux", "cli"],
