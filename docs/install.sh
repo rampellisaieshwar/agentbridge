@@ -75,7 +75,10 @@ fi
 
 say "Installing $SPEC with Python $PYVER (uv downloads that Python if needed) ..."
 # only-managed: always uv's own Python, never the system one, so an apt upgrade cannot break it.
-UV_PYTHON_PREFERENCE=only-managed "$UV" tool install --upgrade --python "$PYVER" "$SPEC" \
+# --refresh-package: ask PyPI again instead of uv's cached index (up to 10 min old), or a run
+# right after a release would install the previous version.
+UV_PYTHON_PREFERENCE=only-managed "$UV" tool install --upgrade --refresh-package agentbridge-tg \
+  --python "$PYVER" "$SPEC" \
   || fail "installing $SPEC failed (see above). Nothing else was changed; run this again to retry."
 
 BIN="$("$UV" tool dir --bin)"
