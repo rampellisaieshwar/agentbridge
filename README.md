@@ -35,7 +35,7 @@ pipx install agentbridge-tg
 agentbridge setup
 ```
 
-Or from npm (macOS, Linux or Windows; needs Python 3.10+, and tmux on macOS and Linux). The npm package installs `agentbridge-tg` into its own Python environment on first run:
+Or from npm (macOS, Linux or Windows; needs tmux on macOS and Linux). The npm package installs `agentbridge-tg` into its own Python environment on first run, using Python 3.10+ if you have it, or one fetched with uv on macOS and Linux:
 
 ```sh
 npm install -g agentbridge-tg
@@ -46,13 +46,15 @@ Use only one install method.
 
 ## Linux
 
-Any distribution with systemd (Ubuntu, Debian, Fedora, Arch, ...). Install tmux and Python 3.10+, then:
+Any distribution with systemd and tmux 3.0 or newer (Ubuntu 20.04 LTS and newer, Debian, Fedora, Arch, ...). Install tmux, then run the installer:
 
 ```sh
-sudo apt install tmux pipx        # Fedora: sudo dnf install tmux pipx · Arch: sudo pacman -S tmux python-pipx
-pipx install agentbridge-tg       # or: npm install -g agentbridge-tg
+sudo apt install tmux             # Fedora: sudo dnf install tmux · Arch: sudo pacman -S tmux
+curl -LsSf https://rampellisaieshwar.github.io/agentbridge/install.sh | sh
 agentbridge setup
 ```
+
+The installer uses [uv](https://docs.astral.sh/uv/), which downloads its own Python 3.12, so the system's Python does not matter (Ubuntu 20.04 ships 3.8) and a distro upgrade cannot break it. It installs uv into `~/.local/bin` if needed, never uses `sudo`, and upgrades AgentBridge when run again. Where Python 3.10+ is installed, `pipx install agentbridge-tg` or `npm install -g agentbridge-tg` work too; npm also fetches Python with uv when none is found. With tmux 3.0 (Ubuntu 20.04) the bar shows ON / OFF / private but clicking them needs a newer tmux: use `agb on`, `agb off`, `agb private` instead.
 
 The bridge runs as a systemd user service (`~/.config/systemd/user/agentbridge.service`) that starts at login and restarts if it stops. Logging out stops it; to keep it running while you are logged out, run `sudo loginctl enable-linger $USER`. Keep-awake uses `systemd-inhibit` (`agb awake charger|always|never`); like on the Mac it cannot prevent lid-closed sleep. Linux has no system keychain that works the same everywhere, so the bot token is kept in `~/.agentbridge/config.env`, readable only by you (mode 600). Without systemd user services (WSL1, containers), run `agentbridge bridge` in a terminal instead. Voice notes need `whisper-cli` and `ffmpeg` on the `PATH` (Homebrew on Linux installs both).
 

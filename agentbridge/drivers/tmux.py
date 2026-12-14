@@ -52,13 +52,18 @@ def agent(name):
 
 
 def folder(name):
-    """The folder the session was started in (optional driver function: /new ↩ offers to switch to it)."""
-    r = tmux("display-message", "-p", "-t", pane(name), "#{session_path}")
-    return r.stdout.strip() if r.returncode == 0 else ""
+    """The folder the session was started in (optional driver function: /new ↩ offers to switch to it).
+    Stored as @ab_folder: tmux 3.0 (Ubuntu 20.04) leaves #{session_path} empty, so that is only the
+    fallback for sessions started before @ab_folder existed."""
+    r = tmux("display-message", "-p", "-t", pane(name), "#{@ab_folder}\t#{session_path}")
+    if r.returncode:
+        return ""
+    stored, _, path = r.stdout.rstrip("\n").partition("\t")
+    return stored or path
 
 
 def set_folder(name, directory):
-    """Nothing to store: tmux keeps the start folder as #{session_path} (see folder)."""
+    tmux("set-option", "-t", pane(name), "@ab_folder", directory)
 
 
 def set_agent(name, agent_name):
@@ -220,8 +225,9 @@ def style_all(bridge_on, click_command=None):
 def new_session(name, directory, env, command, columns=120, lines=40):
     """Start `command` (a list) detached in a new bridged session. Returns an error text or None."""
     args = ["new-session", "-d", "-s", PREFIX + name, "-x", str(columns), "-y", str(lines), "-c", directory]
-    for key, value in env.items():
-        args += ["-e", f"{key}={value}"]
+    # `env K=V cmd` rather than tmux's -e, which tmux 3.0 (Ubuntu 20.04) does not have.
+    if env:
+        command = ["env", *(f"{key}={value}" for key, value in env.items()), *command]
     result = tmux(*args, *command)
     if result.returncode:
         return result.stderr.strip() or "tmux failed"

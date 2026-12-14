@@ -353,7 +353,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
   <div class="hero">
     <div class="wrap">
       <div>
-        <p class="eyebrow">Open source · macOS · Linux · Windows preview · v0.4.1</p>
+        <p class="eyebrow">Open source · macOS · Linux · Windows preview · v0.4.2</p>
         <h1 style="margin-top:14px">Your coding agents, <em>in your pocket.</em><span class="caret" aria-hidden="true"></span></h1>
         <p class="lede">AgentBridge connects the Claude Code, Codex and agy sessions running on your Mac to a private Telegram chat. Approve a command, answer a question, or send the next prompt from your phone. The work keeps running on your Mac, in the same terminal you left.</p>
         <div class="agents" aria-label="Supported agents"><span>claude</span><span>codex</span><span>agy</span></div>
@@ -537,8 +537,8 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
       </div>
       <div class="code" id="pane-linux" role="tabpanel" aria-labelledby="tab-linux" hidden>
         <button class="copy" type="button">Copy</button>
-<pre><span class="p">$ </span>sudo apt install tmux pipx
-<span class="p">$ </span>pipx install agentbridge-tg
+<pre><span class="p">$ </span>sudo apt install tmux
+<span class="p">$ </span>curl -LsSf https://rampellisaieshwar.github.io/agentbridge/install.sh | sh
 <span class="p">$ </span>agentbridge setup</pre>
       </div>
       <div class="code" id="pane-npm" role="tabpanel" aria-labelledby="tab-npm" hidden>
@@ -551,7 +551,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
 <pre><span class="p">PS&gt; </span>pipx install agentbridge-tg
 <span class="p">PS&gt; </span>agentbridge setup</pre>
       </div>
-      <div class="req"><span>macOS, Linux with systemd, or Windows 10/11 (preview)</span><span>Python 3.10+</span><span>tmux (macOS and Linux)</span><span>claude, codex or agy on your PATH</span><span>A Telegram account</span></div>
+      <div class="req"><span>macOS, Linux with systemd, or Windows 10/11 (preview)</span><span>Python 3.10+ (the Linux installer brings its own)</span><span>tmux (macOS and Linux)</span><span>claude, codex or agy on your PATH</span><span>A Telegram account</span></div>
 
       <ol class="steps" aria-label="What agentbridge setup does">
         <li><div><h3>Check this Mac</h3><p>Setup looks for tmux (and offers to install it with Homebrew) and lists which agents it found.</p></div></li>
@@ -685,7 +685,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
         <details><summary>What happens when my Mac sleeps or the lid is closed?</summary><p>A sleeping Mac can't receive messages. On the charger the bridge keeps it awake (unless you choose <code>never</code>). On battery the Mac sleeps normally. Messages older than 5 minutes are skipped when it wakes, so resend anything important.</p></details>
         <details><summary>Can I still run an agent without the bridge?</summary><p>Yes. <code>command claude</code> runs the plain CLI. You can also hide a running session with <code>agb private</code>, or switch the whole bridge off with <code>agb off</code>.</p></details>
         <details><summary>Does it need Claude Code's skip-permissions mode?</summary><p>No. Approvals are the point: permission prompts come to your phone as buttons. Launches with permission-bypass flags pass straight through unbridged.</p></details>
-        <details><summary>Does it work on Windows or Linux?</summary><p>Windows 10 and 11 are supported as a preview. Install with <code>pipx install agentbridge-tg</code> in PowerShell; the package includes its own small session host (<code>abhost.exe</code>) in place of tmux, so nothing else is needed. Sessions start with <code>agb claude</code> or <code>agb codex</code>, and Ctrl+] detaches. The token goes in Windows Credential Manager and the bridge runs from Task Scheduler. The bottom bar works as on the Mac: click ON, OFF or private. Hold Shift while dragging to select text in the terminal. On Linux (any distribution with systemd) install tmux and run <code>pipx install agentbridge-tg</code>. The bridge runs as a systemd user service that starts at login; to keep it running while logged out, run <code>sudo loginctl enable-linger $USER</code>. The token is kept in a config file only you can read, and keep-awake uses <code>systemd-inhibit</code>.</p></details>
+        <details><summary>Does it work on Windows or Linux?</summary><p>Windows 10 and 11 are supported as a preview. Install with <code>pipx install agentbridge-tg</code> in PowerShell; the package includes its own small session host (<code>abhost.exe</code>) in place of tmux, so nothing else is needed. Sessions start with <code>agb claude</code> or <code>agb codex</code>, and Ctrl+] detaches. The token goes in Windows Credential Manager and the bridge runs from Task Scheduler. The bottom bar works as on the Mac: click ON, OFF or private. Hold Shift while dragging to select text in the terminal. On Linux (any distribution with systemd and tmux 3.0+, e.g. Ubuntu 20.04 LTS or newer) install tmux and run <code>curl -LsSf https://rampellisaieshwar.github.io/agentbridge/install.sh | sh</code>: it installs with <a href="https://docs.astral.sh/uv/">uv</a>, which brings its own Python, so the system Python does not matter. <code>pipx install agentbridge-tg</code> also works where Python 3.10+ is installed. The bridge runs as a systemd user service that starts at login; to keep it running while logged out, run <code>sudo loginctl enable-linger $USER</code>. The token is kept in a config file only you can read, and keep-awake uses <code>systemd-inhibit</code>.</p></details>
         <details><summary>How do I uninstall it?</summary><p>Run <code>agb service uninstall</code>, <code>agb agy-setup --remove</code> and <code>agb voice-setup --remove</code> if you used them, and <code>agb token --clear</code>. Then <code>brew uninstall agentbridge</code> (or <code>pipx uninstall agentbridge-tg</code>) and <code>rm -rf ~/.agentbridge</code>. Remove the AgentBridge alias lines from <code>~/.zshrc</code> or <code>~/.bashrc</code>.</p></details>
       </div>
     </div>

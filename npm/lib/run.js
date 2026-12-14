@@ -5,7 +5,8 @@
 // that environment, keep working across npm upgrades. Nothing runs at `npm install` time.
 //
 // Settings (environment variables):
-//   AGENTBRIDGE_PYTHON    Python 3.10+ to build the environment with (default: found on PATH)
+//   AGENTBRIDGE_PYTHON    Python 3.10+ to build the environment with (default: found on PATH;
+//                         none on macOS/Linux -> uv downloads Python 3.12 into <home>/python)
 //   AGENTBRIDGE_NPM_HOME  where the environment lives
 //   AGENTBRIDGE_PIP_SPEC  what pip installs (default agentbridge-tg==<this npm version>)
 
@@ -48,9 +49,33 @@ function findPython() {
   return null;
 }
 
-function run(cmd, args) {
-  const r = spawnSync(cmd, args, { stdio: ["ignore", "inherit", "inherit"], windowsHide: true });
+function run(cmd, args, env) {
+  const r = spawnSync(cmd, args, { stdio: ["ignore", "inherit", "inherit"], windowsHide: true, env: env || process.env });
   return !r.error && r.status === 0;
+}
+
+// No Python 3.10+ (e.g. Ubuntu 20.04 ships 3.8): let uv fetch one. uv and its Python live next
+// to the environment (fixed paths), so npm upgrades and system Python changes do not touch them.
+function uvPython() {
+  const uvDir = path.join(HOME, "uv");
+  const env = { ...process.env, UV_PYTHON_INSTALL_DIR: path.join(HOME, "python"), UV_PYTHON_PREFERENCE: "only-managed" };
+  const which = (cmd) => { const r = spawnSync("sh", ["-c", `command -v ${cmd}`], { encoding: "utf8" }); return r.status === 0 ? r.stdout.trim() : ""; };
+  let uv = [path.join(uvDir, "uv"), which("uv"), path.join(os.homedir(), ".local", "bin", "uv")].find((p) => p && fs.existsSync(p));
+  if (!uv) {
+    const get = which("curl") ? "curl -LsSf" : which("wget") ? "wget -qO-" : "";
+    if (!get) return null;
+    say(`AgentBridge: no Python 3.10+ found; installing uv into ${uvDir} to fetch one ...`);
+    fs.mkdirSync(uvDir, { recursive: true });
+    if (!run("sh", ["-c", `${get} https://astral.sh/uv/install.sh | sh`],
+      { ...process.env, UV_INSTALL_DIR: uvDir, UV_NO_MODIFY_PATH: "1" })) return null;
+    uv = path.join(uvDir, "uv");
+    if (!fs.existsSync(uv)) return null;
+  }
+  say("AgentBridge: downloading Python 3.12 with uv ...");
+  if (!run(uv, ["python", "install", "3.12"], env)) return null;
+  const r = spawnSync(uv, ["python", "find", "3.12"], { encoding: "utf8", env });
+  const py = r.status === 0 ? r.stdout.trim() : "";
+  return py && okPython([py]) ? [py] : null;
 }
 
 function spec() {
@@ -65,7 +90,7 @@ function ensureInstalled() {
 
   const venvPython = path.join(BIN, WIN ? "python.exe" : "python");
   if (!fs.existsSync(venvPython)) {
-    const py = findPython();
+    const py = findPython() || (WIN ? null : uvPython());
     if (!py) {
       say("AgentBridge needs Python 3.10 or newer, and none was found.\n" +
         (WIN ? "  Install it from https://www.python.org/downloads/ (or: winget install Python.Python.3.12)\n"

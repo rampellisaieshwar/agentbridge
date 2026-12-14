@@ -207,6 +207,7 @@ def cmd_new(a):
     if error:
         sys.exit(error)
     tmuxctl.set_agent(a.name, "claude")
+    tmuxctl.set_folder(a.name, directory)
     tmuxctl.style_session(a.name, service_state()[0] == "running", CLICK)
     for _ in range(20):
         time.sleep(0.5)
