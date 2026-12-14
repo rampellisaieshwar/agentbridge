@@ -7,6 +7,7 @@ terminal  runs agent CLIs in sessions the bridge can read and type into.
             is_private(n) set_private(n, p) shared_names()
             style_session(n, bridge_on, click_cmd) style_all(bridge_on, click_cmd)
             agy_prompt(n) agy_answer(n, allow) tmux(*args)  [new_session / attach / kill used by cli]
+            set_folder(n, dir) folder(n)  [the folder a session started in: /new ↩ "Switch to it"]
 service   keeps the bridge running in the background, at login, and the machine awake.
           launchd (macOS), systemd --user (Linux), a Task Scheduler task (Windows):
             install(command, log_file, workdir) uninstall() stop() state() running() installed()
@@ -21,7 +22,7 @@ else:
 # The contract every driver must meet (tests/test_drivers.py checks it).
 TERMINAL_API = ("names", "alive", "capture", "state", "agent", "set_agent", "send_text", "escape", "press_enter", "mode",
                 "set_mode", "input_lines", "is_private", "set_private", "shared_names", "style_session",
-                "style_all", "agy_prompt", "agy_answer", "new_session", "attach", "kill")
+                "style_all", "agy_prompt", "agy_answer", "new_session", "attach", "kill", "set_folder", "folder")
 SERVICE_API = ("install", "uninstall", "stop", "state", "running", "installed")
 
 if sys.platform == "win32":

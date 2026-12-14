@@ -2,7 +2,7 @@ name: Linux
 
 on:
   push:
-    branches: [linux]
+    branches: [linux, package]
   workflow_dispatch:
 
 jobs:
@@ -24,7 +24,7 @@ jobs:
         run: |
           fail=0
           for t in tests/test_*.py; do
-            case "$t" in *test_win*) continue;; esac
+            case "$t" in *test_win_resume*) ;; *test_win*) continue;; esac  # test_win_resume: any platform
             echo "::group::$t"
             timeout 900 .venv/bin/python "$t" || { echo "::error::$t failed"; fail=1; }
             echo "::endgroup::"

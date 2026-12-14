@@ -353,7 +353,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
   <div class="hero">
     <div class="wrap">
       <div>
-        <p class="eyebrow">Open source · macOS · Linux · Windows preview · v0.3.0</p>
+        <p class="eyebrow">Open source · macOS · Linux · Windows preview · v0.4.0</p>
         <h1 style="margin-top:14px">Your coding agents, <em>in your pocket.</em><span class="caret" aria-hidden="true"></span></h1>
         <p class="lede">AgentBridge connects the Claude Code, Codex and agy sessions running on your Mac to a private Telegram chat. Approve a command, answer a question, or send the next prompt from your phone. The work keeps running on your Mac, in the same terminal you left.</p>
         <div class="agents" aria-label="Supported agents"><span>claude</span><span>codex</span><span>agy</span></div>
@@ -573,7 +573,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
       </div>
       <div class="guide">
         <div class="card"><h3>Start an agent</h3><p>With the aliases on, type <code>claude</code>, <code>codex</code> or <code>agy</code> as usual. The agent opens in a tmux session named after the folder, and the status bar shows the bridge switch.</p><p>Want a plain session? Run <code>command claude</code>. Subcommands, pipes and print or help flags also skip the bridge. Without aliases, <code>agb claude</code> starts one bridged.</p></div>
-        <div class="card"><h3>Talk from the phone</h3><ul><li><code>/list</code> shows shared sessions with buttons.</li><li><code>/new</code> starts a session in a folder you pick (PIN required); <code>/end</code> closes one.</li><li><code>/use webapp</code> picks the session your messages go to.</li><li>Reply to a session's message to send to that session.</li><li><code>/log 50</code> shows the last 50 terminal lines; <code>/stop</code> sends Esc.</li><li><code>/help</code> lists everything. Long replies arrive as a <code>.md</code> file.</li></ul></div>
+        <div class="card"><h3>Talk from the phone</h3><ul><li><code>/list</code> shows shared sessions with buttons.</li><li><code>/new</code> starts a session in a folder you pick, or ↩ resumes one of your past conversations there (PIN required); <code>/end</code> closes one.</li><li><code>/use webapp</code> picks the session your messages go to.</li><li>Reply to a session's message to send to that session.</li><li><code>/log 50</code> shows the last 50 terminal lines; <code>/stop</code> sends Esc.</li><li><code>/help</code> lists everything. Long replies arrive as a <code>.md</code> file.</li></ul></div>
         <div class="card"><h3>Approvals and questions</h3><p>Permission requests arrive with Allow and Deny and a short id. You can also type <code>y a12f</code> or <code>n a12f</code>. Claude's questions arrive as option buttons. Approving at the Mac updates the message on the phone.</p></div>
         <div class="card"><h3>Watch a session</h3><p>By default you only hear about turns you started from the phone, plus approvals and questions. <code>/watch webapp</code> (or <code>/watch all</code>) forwards the desk activity as well. <code>/watching</code> lists them.</p></div>
         <div class="card"><h3>Send photos and files</h3><p>Attach with a caption and it is sent with that text when the session is idle. Without a caption, it waits up to 10 minutes for your next message, or send <code>/send</code>.</p></div>
@@ -611,7 +611,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
         <div class="tbl"><h3>In Telegram</h3>
           <table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>
             <tr><td><code>/list</code></td><td>Shared sessions, with buttons.</td></tr>
-            <tr><td><code>/new</code> <i>[folder] [agent]</i></td><td>Start a new session from the phone: tap through folders (or make a new one), pick Claude, Codex or agy. Asks for your PIN first.</td></tr>
+            <tr><td><code>/new</code> <i>[folder] [agent]</i></td><td>Start a new session from the phone: tap through folders (or make a new one), pick Claude, Codex or agy: 🆕 for a new conversation, or ↩ Resume to pick one of that agent's past conversations in the folder. Asks for your PIN first.</td></tr>
             <tr><td><code>/use</code> <i>name</i></td><td>Pick the session your messages go to.</td></tr>
             <tr><td><code>/end</code> <i>[name]</i></td><td>Close a session (<code>/exit</code> works too). Asks first; the conversation can be resumed at the computer.</td></tr>
             <tr><td><code>/watch</code> <i>name|all</i></td><td>Also forward desk activity. <code>/unwatch</code> stops it.</td></tr>

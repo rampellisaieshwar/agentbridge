@@ -22,6 +22,13 @@ PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 MACHINE = {"win32": "PC", "darwin": "Mac"}.get(sys.platform, "computer")
 MACHINE_LONG = {"win32": "Windows PC", "darwin": "Mac"}.get(sys.platform, "Linux computer")
 TOKEN_STORE = {"win32": "Windows Credential Manager", "darwin": "macOS Keychain"}.get(sys.platform, "config file")
+
+
+def token_store():
+    """Where a saved token lives on this system (read at call time, so tests can switch platform)."""
+    return {"win32": "Windows Credential Manager", "darwin": "macOS Keychain"}.get(sys.platform, "config file")
+
+
 def _default_home():
     if sys.platform == "win32":
         return os.path.join(os.environ.get("LOCALAPPDATA") or
@@ -110,7 +117,7 @@ def get_token():
 
 def token_location():
     if get_keychain_token():
-        return TOKEN_STORE
+        return token_store()
     return "config.env" if read_config().get("TELEGRAM_BOT_TOKEN") else None
 
 

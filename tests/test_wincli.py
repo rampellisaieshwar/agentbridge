@@ -36,7 +36,7 @@ class WinCliTests(unittest.TestCase):
     def test_token_clear_names_the_right_store(self):
         import contextlib
         import io
-        for platform, store in (('win32', 'Windows Credential Manager'), ('darwin', 'Keychain')):
+        for platform, store in (('win32', 'Windows Credential Manager'), ('darwin', 'macOS Keychain')):
             out = io.StringIO()
             with mock.patch.object(cli.sys, 'platform', platform), \
                     mock.patch.object(cli.config, 'delete_token') as delete, \
@@ -99,7 +99,11 @@ class WinCliTests(unittest.TestCase):
         driver.new_session.return_value = None
         with mock.patch.object(cli.sys, 'platform', 'win32'), mock.patch.object(cli, 'tmuxctl', driver), mock.patch.object(cli, 'inside_bridge', return_value=False), mock.patch.object(cli, 'wants_plain', return_value=None), mock.patch.object(cli, 'hook_args', return_value=['--settings', 'a b']), mock.patch.object(cli, 'service_state', return_value=('running', None)), mock.patch.dict(os.environ, {'AB_CLAUDE_BIN': r'C:\bin\claude.exe'}):
             cli.cmd_agent('claude', ['hello world'])
-        self.assertEqual(driver.new_session.call_args.args[3], [r'C:\bin\claude.exe', '--settings', 'a b', 'hello world'])
+        argv = driver.new_session.call_args.args[3]
+        # runs inside the session wrapper (agentbridge.agentwrap), which then runs the agent itself
+        self.assertEqual(argv[1:6], ['-m', 'agentbridge.agentwrap', 'claude', r'C:\bin\claude.exe', '--'])
+        self.assertEqual(argv[6:], [r'C:\bin\claude.exe', '--settings', 'a b', 'hello world'])
+        driver.set_folder.assert_called_once()
         driver.attach.assert_called_once()
 
 if __name__ == '__main__':

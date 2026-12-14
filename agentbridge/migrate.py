@@ -55,12 +55,12 @@ def run(cli, old, say=print):
         conf = json.load(open(voice))
         conf["model"] = os.path.join(config.MODELS_DIR, os.path.basename(conf.get("model", "")))
         json.dump(conf, open(voice, "w"))
-    say("3. Bot token -> " + config.TOKEN_STORE)
+    say("3. Bot token -> " + config.token_store())
     env = read_env(os.path.join(old, ".env"))
     token = env.pop("TELEGRAM_BOT_TOKEN", "")
     if token:
         where = config.set_token(token)
-        say(f"   saved in the {config.TOKEN_STORE if where == 'keychain' else 'config file'}")
+        say(f"   saved in the {config.token_store() if where == 'keychain' else 'config file'}")
     rest = {k: v for k, v in env.items() if k in ("TELEGRAM_CHAT_ID", "AB_TRANSPORT")}
     if rest:
         config.write_config(rest)

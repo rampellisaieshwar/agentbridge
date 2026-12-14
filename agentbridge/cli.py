@@ -296,6 +296,46 @@ def session_env(name, directory, agent_name):
     return env
 
 
+from .agentwrap import HOLD_MARK  # noqa: E402  (also printed by the Windows wrapper)
+
+
+def console_python():
+    """python.exe for a session wrapper: the background bridge itself runs under pythonw.exe."""
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        console = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.exists(console):
+            return console
+    return exe
+
+
+def hold_on_error(command, agent_name=None, binary=None):
+    """tmux closes a pane the moment its program ends, and the program's last words go with it.
+    If the agent fails within 30 s, keep its message on screen until Enter.
+    Ctrl-C (130) and hang-up (129) close as before.
+
+    Claude: a conversation running in Claude's own background cannot be resumed with --settings
+    (our hooks), so `claude --settings .. --resume <id>` (or -r, --continue) refuses with
+    "That session is running in the background (<id>) ...". Plain claude would attach to it, so
+    we do the same: claude attach <id> in this pane.
+    Windows: the same in Python (agentbridge.agentwrap); abhost reads state from the screen only."""
+    if sys.platform == "win32":
+        return [console_python(), "-m", "agentbridge.agentwrap", agent_name or "", binary or command[0], "--", *command]
+    attach = ""
+    if agent_name == "claude":
+        attach = ('if [ "$s" -eq 1 ] && [ -n "$TMUX" ]; then '
+                  f"id=$('{tmuxctl.TMUX_BIN}' capture-pane -p -J -S -30 | "
+                  "sed -n 's/.*running in the background (\\([0-9a-f]\\{8\\}\\)).*/\\1/p' | tail -n 1); "
+                  'if [ -n "$id" ]; then printf "\\nagentbridge: it runs in Claude\'s background, opening it with: '
+                  'claude attach %s\\n" "$id"; "$1" attach "$id"; exit $?; fi; fi; ')
+    # set -m: the agent gets its own process group, so tmux still names it (not sh) as the pane's program
+    script = ('set -m; t=$(date +%s); "$@"; s=$?; ' + attach +
+              'if [ "$s" -ne 0 ] && [ "$s" -ne 130 ] && [ "$s" -ne 129 ] && [ $(( $(date +%s) - t )) -lt 30 ]; then '
+              f'printf "\\n{HOLD_MARK}%s stopped (exit code %s). Press Enter to close.\\n" "${{1##*/}}" "$s"; '
+              'read _; fi; exit "$s"')
+    return ["/bin/sh", "-c", script, "agentbridge", *command]
+
+
 def _exec_plain(binary, args):
     if sys.platform == "win32":
         raise SystemExit(subprocess.call(windows_agent_command([binary, *args])))
@@ -325,11 +365,14 @@ def cmd_agent(agent_name, args):
     if size.columns <= 0 or size.lines <= 0:  # a terminal reporting 0x0: Python 3.10 returns it as is
         size = os.terminal_size((120, 40))
     error = tmuxctl.new_session(name, directory, session_env(name, directory, agent_name),
-                                windows_agent_command([binary, *hook_args(agent_name), *args]), size.columns, size.lines)
+                                hold_on_error(windows_agent_command([binary, *hook_args(agent_name), *args]),
+                                              agent_name, binary),
+                                size.columns, size.lines)
     if error:
         print(f"agentbridge: could not start a session ({error}), starting plain {agent_name}", file=sys.stderr)
         _exec_plain(binary, args)
     tmuxctl.set_agent(name, agent_name)
+    tmuxctl.set_folder(name, directory)
     tmuxctl.style_session(name, service_state()[0] == "running", CLICK)
     tmuxctl.attach(name)
 
@@ -379,8 +422,35 @@ def phone_folder_problem(directory):
     return None
 
 
-def start_for_phone(agent_name, directory):
-    """Start a bridged session from the phone (/new). Returns (name, None) or (None, why not)."""
+# Each agent's own "continue the most recent conversation" (claude and codex: the one in this folder),
+# and "resume this conversation id".
+RESUME_ARGS = {"claude": ["--continue"], "codex": ["resume", "--last"], "agy": ["--continue"]}
+RESUME_ID_ARGS = {"claude": ["--resume"], "codex": ["resume"], "agy": ["--conversation"]}
+
+
+def agent_argv(binary, agent_name, resume=False):
+    """Command line for a phone-started session, hooks loaded. resume: False (new conversation),
+    True (the most recent one) or a conversation id from history.conversations()."""
+    if not resume:
+        return [binary, *hook_args(agent_name)]
+    from .history import ID_RE
+    if resume is not True and not ID_RE.fullmatch(str(resume)):
+        raise ValueError("bad conversation id")
+    extra = RESUME_ARGS[agent_name] if resume is True else [*RESUME_ID_ARGS[agent_name], resume]
+    if agent_name == "codex":  # a subcommand: its options come after it
+        return [binary, *extra, *hook_args("codex")]
+    return [binary, *hook_args(agent_name), *extra]
+
+
+def agent_binary(agent_name):
+    """The agent CLI as the bridge sees it (the bridge's own PATH is short), or None."""
+    return os.environ.get(f"AB_{agent_name.upper()}_BIN") or shutil.which(agent_name, path=agent_path())
+
+
+def start_for_phone(agent_name, directory, resume=False, stop_first=False):
+    """Start a bridged session from the phone (/new). Returns (name, None) or (None, why not).
+    resume: False, True (the most recent conversation) or a conversation id.
+    stop_first: that Claude conversation runs in Claude's background; stop it there first."""
     if agent_name not in AGENT_CLI:
         return None, f"Unknown agent {agent_name}. Use claude, codex or agy."
     directory = os.path.realpath(os.path.expanduser(directory))
@@ -399,15 +469,23 @@ def start_for_phone(agent_name, directory):
             ready = False
         if not ready:
             return None, "agy is not bridged yet. Run  agb agy-setup  once at the computer."
+    if stop_first and agent_name == "claude" and resume not in (True, False):
+        from .history import ID_RE
+        if ID_RE.fullmatch(str(resume)):
+            subprocess.run(windows_agent_command([binary, "stop", resume]), capture_output=True, timeout=30,
+                           env={**os.environ, "PATH": path} if sys.platform != "win32" else None,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     name = auto_name(directory, set(tmuxctl.names()))
     env = session_env(name, directory, agent_name)
     if sys.platform != "win32":
         env["PATH"] = path
     error = tmuxctl.new_session(name, directory, env,
-                                windows_agent_command([binary, *hook_args(agent_name)]))
+                                hold_on_error(windows_agent_command(agent_argv(binary, agent_name, resume)),
+                                              agent_name, binary))
     if error:
         return None, f"Could not start the session: {error}"
     tmuxctl.set_agent(name, agent_name)
+    tmuxctl.set_folder(name, directory)
     tmuxctl.style_session(name, True, CLICK)
     return name, None
 
@@ -844,7 +922,7 @@ def save_token(token):
 def cmd_token(a):
     if a.clear:
         config.delete_token()
-        store = config.TOKEN_STORE
+        store = config.token_store()
         print(f"Bot token removed from the {store} and config." if store != "config file"
               else "Bot token removed from the config file.")
         return
@@ -853,7 +931,7 @@ def cmd_token(a):
     bot, where = save_token(token)
     if not bot:
         sys.exit("Telegram did not accept that token. Nothing was changed.")
-    print(f"Token for @{bot} saved in the {config.TOKEN_STORE if where == 'keychain' else 'config file'}."
+    print(f"Token for @{bot} saved in the {config.token_store() if where == 'keychain' else 'config file'}."
           " The bridge uses it from now on.")
 
 

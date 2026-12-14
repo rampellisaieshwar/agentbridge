@@ -2,7 +2,8 @@ name: Windows host
 
 on:
   push:
-    branches: [windows]
+    branches: [windows, package]
+  workflow_dispatch:
 
 jobs:
   abhost:
@@ -56,6 +57,7 @@ jobs:
 
   python-drivers:
     strategy:
+      fail-fast: false  # a macOS failure must not hide the Windows result
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}

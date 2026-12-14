@@ -18,6 +18,7 @@ class WindowsSetupTests(unittest.TestCase):
                 mock.patch("builtins.input", side_effect=["n", "maybe", "yes", "n"]) as answers, \
                 mock.patch.object(setup_wizard, "install_aliases") as install:
             service = mock.Mock()
+            service.RUN_DIR = tempfile.mkdtemp(prefix="ab-winsetup-")  # setup checks for an existing PIN there
             service.launcher.return_value = "agentbridge.exe"
             setup_wizard.setup_options(service, ["claude", "agy"])
         self.assertEqual(sum("Bridge agy too?" in call.args[0] for call in answers.call_args_list), 1)

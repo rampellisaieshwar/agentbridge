@@ -103,7 +103,7 @@ def setup_token(cli):
         token = secret("Paste the token (shown as *): ")
         bot, where = cli.save_token(token)
         if bot:
-            say(f"     ✓ @{bot}, token saved in the {config.TOKEN_STORE if where == 'keychain' else 'config file'}")
+            say(f"     ✓ @{bot}, token saved in the {config.token_store() if where == 'keychain' else 'config file'}")
             return bot
         say("     ✗ Telegram did not accept that token. Check it was copied whole.")
     return None

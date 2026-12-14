@@ -76,6 +76,15 @@ def set_agent(name, agent_name):
     _request("set-option", name, "@ab_agent", agent_name)
 
 
+def set_folder(name, directory):
+    _request("set-option", name, "@ab_folder", directory)
+
+
+def folder(name):
+    """The folder the session was started in (/new ↩ offers to switch to it)."""
+    return _request("get-option", name, "@ab_folder").get("value") or ""
+
+
 def input_lines(name, lines=None, agent_name=None):
     agent_name = agent_name or agent(name)
     lines = _lines(capture(name)) if lines is None else lines

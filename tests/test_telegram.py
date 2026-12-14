@@ -15,6 +15,7 @@ ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")},
        "AB_TG_BASE": f"http://127.0.0.1:{API}", "AB_TG_POLL": "1", "AB_TG_ERROR_WAIT": "1", "AB_TG_AUTH_WAIT": "2", "AB_HOOK_PORT": str(HOOK),
        "AB_RUN_DIR": RUN, "AB_DB": T + "/tg.db", "AB_APPROVAL_TTL": "30",
        "AB_CLAUDE_BIN": T + "/bin/fakeclaude",  # /new starts this: asks to trust, then looks idle
+       "CLAUDE_CONFIG_DIR": T + "/claude-home",  # past conversations for /new ↩ Resume
        "TMUX_TMPDIR": T}  # private tmux server: real sessions cannot leak into the test
 PY = ROOT + "/.venv/bin/python"
 
@@ -638,7 +639,12 @@ _policy.set_pin(RUN, "4826")
 import sqlite3 as _sql  # the unlock tests above paused PIN entry: start clean
 _db = _sql.connect(T + "/tg.db"); _db.execute("delete from kv where k in ('pin_paused_until','pin_fails','pin_disabled')"); _db.commit(); _db.close()
 open(BIN + "/fakeclaude", "w").write(
-    "#!/bin/sh\nclear; echo 'Do you trust the files in this folder?'; echo '> 1. Yes, I trust this folder'\n"
+    f"#!/bin/sh\ncase \"$1\" in agents) cat {T}/agents.json 2>/dev/null || echo '[]'; exit 0;; "
+    f"stop) echo \"$@\" >> {T}/stopped.txt; exit 0;; attach) echo \"$@\" >> {T}/attached.txt;; esac\n"
+    f"echo \"$@\" > {T}/new-args.txt\n"
+    "case \"$*\" in *55555555-*) echo 'Error: No conversation found with session ID: 55555555'; exit 1;; "
+    "*--resume\\ 11111111-*) echo 'That session is running in the background (11111111). Run claude attach 11111111 to open it'; exit 1;; esac\n"
+    "clear; echo 'Do you trust the files in this folder?'; echo '> 1. Yes, I trust this folder'\n"
     f"read x; clear; cat {T}/claude-screen.txt; stty raw -echo; exec {BIN}/claude{CAT_ARGS} > {T}/new-keys.txt\n")
 os.chmod(BIN + "/fakeclaude", 0o755); open(T + "/claude-screen.txt", "w").write(IDLE)
 m = say_and_expect("/new", r"Use this folder")
@@ -654,6 +660,17 @@ check("missing folder refused", say_and_expect("/new /no/such/dir claude", "No s
 check("unknown agent word becomes part of the path", say_and_expect(f"/new {OUT} gpt", "No such folder"))
 m = say_and_expect(f"/new {PROJ}", r"Which agent")
 check("/new <folder> asks which agent", m and "a:codex" in json.dumps(m), m)
+check("agent picker offers ↩ Resume per agent", m and "r:claude" in json.dumps(m) and "r:agy" in json.dumps(m), m)
+rp = say_and_expect(f"/new {PROJ}", r"Which agent")
+rpid = re.search(r"f:([0-9a-f]{4}):r:claude", json.dumps(rp or {}))
+if rpid:
+    k = len(sent("editMessageText")); tap(f"f:{rpid[1]}:r:claude", message_id=81)
+    none = expect(r"No earlier Claude conversations", "editMessageText", k)
+    check("↩ Resume with no past conversations says so, offers last-anyway and 🆕",
+          none and f"f:{rpid[1]}:hl" in json.dumps(none) and f"f:{rpid[1]}:a:claude" in json.dumps(none), none)
+    n = len(sent()); tap(f"f:{rpid[1]}:hl", message_id=81)
+    check("'try the last one anyway' asks the PIN to resume", expect(r"Send your PIN to resume your last Claude conversation", start=n))
+    n = len(sent()); msg("0000"); expect("Nothing was started", start=n)
 own = say_and_expect(f"/new {PROJ}", r"Which agent")  # its own picker: the one above is used below
 pick = re.search(r"f:([0-9a-f]{4}):back", json.dumps(own or {}))
 if pick:  # Back to the folder view of a folder outside home: no New folder there
@@ -684,6 +701,87 @@ if trust:
     tap("k:sub"); time.sleep(1.5)
 check("typed /new <folder> claude starts at once; Cancel closes it", trust and
       subprocess.run(["tmux", "has-session", "-t", "=ab-sub"], env=ENV, capture_output=True).returncode, trust)
+check("a new session is started without --continue", "--continue" not in open(T + "/new-args.txt").read())
+# three past Claude conversations in PROJ/sub, as Claude stores them
+SUBDIR = os.path.realpath(PROJ + "/sub")
+CHIST = T + "/claude-home/projects/" + re.sub(r"[^A-Za-z0-9]", "-", SUBDIR)
+shutil.rmtree(T + "/claude-home", ignore_errors=True); os.makedirs(CHIST)
+for i, (cid, first, title) in enumerate([("11111111-aaaa-4aaa-8aaa-000000000001", "oldest task", ""),
+                                         ("22222222-aaaa-4aaa-8aaa-000000000002", "fix the login bug", "Login bug fix"),
+                                         ("33333333-aaaa-4aaa-8aaa-000000000003", "newest task here", "")]):
+    lines = [{"type": "user", "isMeta": True, "cwd": SUBDIR, "message": {"role": "user", "content": "<command-name>x"}},
+             {"type": "user", "cwd": SUBDIR, "message": {"role": "user", "content": [{"type": "text", "text": first}]}}]
+    if title: lines.append({"type": "ai-title", "aiTitle": title, "sessionId": cid})
+    open(f"{CHIST}/{cid}.jsonl", "w").write("".join(json.dumps(l) + "\n" for l in lines))
+    os.utime(f"{CHIST}/{cid}.jsonl", (time.time() - 3600 * (3 - i),) * 2)
+open(f"{CHIST}/44444444-aaaa-4aaa-8aaa-000000000004.jsonl", "w").write("")  # empty: not listed
+lst = say_and_expect(f"/new {PROJ}/sub claude resume", r"Claude conversations here \(3\)")
+order = lst and [lst["text"].find(x) for x in ("newest task here", "Login bug fix", "oldest task")]
+check("typed ... claude resume lists the folder's conversations, newest first, with titles",
+      order and -1 not in order and order == sorted(order) and "fix the login bug" not in lst["text"], lst)
+hp = re.search(r"f:([0-9a-f]{4}):h1", json.dumps(lst or {}))
+if hp:
+    n = len(sent()); tap(f"f:{hp[1]}:h1", message_id=82)
+    check("tapping one asks the PIN naming it", expect(r"PIN to resume the Claude conversation “Login bug fix”", start=n))
+    msg("4826"); trust = expect(r"trust this folder", start=n, secs=15)
+    args = open(T + "/new-args.txt").read() if os.path.exists(T + "/new-args.txt") else ""
+    check("it starts claude --resume <that id>, hooks loaded",
+          "--resume 22222222-aaaa-4aaa-8aaa-000000000002" in args and "--settings" in args, args)
+    lst2 = say_and_expect(f"/new {PROJ}/sub claude resume", r"Already open: sub")
+    sp = re.search(r"f:([0-9a-f]{4}):s0", json.dumps(lst2 or {}))
+    check("a live session in that folder is offered to switch to", sp, lst2)
+    msg("/use tgnone")
+    if sp:
+        n = len(sent()); tap(f"f:{sp[1]}:s0", message_id=83)
+        ok = expect(r"It is now the active session", start=n)
+        check("Switch tap makes it the active session", ok and say_and_expect("/status", r"sub"),
+              [c for c in sent()[n:]])
+    if trust:
+        tap("k:sub"); time.sleep(1.5)
+# Claude's own background sessions (claude agents --json): 🌙 in the list
+open(f"{CHIST}/55555555-aaaa-4aaa-8aaa-000000000005.jsonl", "w").write(json.dumps(
+    {"type": "user", "cwd": SUBDIR, "message": {"role": "user", "content": "will fail"}}) + "\n")
+os.utime(f"{CHIST}/55555555-aaaa-4aaa-8aaa-000000000005.jsonl", (time.time() - 3 * 86400,) * 2)
+open(T + "/agents.json", "w").write(json.dumps([
+    {"id": "33333333", "kind": "background", "sessionId": "33333333-aaaa-4aaa-8aaa-000000000003", "status": "idle", "state": "done"},
+    {"id": "11111111", "kind": "background", "sessionId": "11111111-aaaa-4aaa-8aaa-000000000001", "state": "blocked"},
+    {"pid": 1, "kind": "interactive", "sessionId": "22222222-aaaa-4aaa-8aaa-000000000002"}]))
+lst = say_and_expect(f"/new {PROJ}/sub claude resume", r"conversations here \(4\)")
+check("background conversations marked 🌙 (only those)", lst and lst["text"].count("🌙") == 3
+      and "🌙 just now" not in lst["text"], lst)  # 2 rows + the legend line
+hp = re.search(r"f:([0-9a-f]{4}):h0", json.dumps(lst or {}))
+if hp:
+    n = len(sent()); tap(f"f:{hp[1]}:h2", message_id=84)
+    check("a busy background conversation: PIN, not stopped", expect(r"PIN to resume the Claude conversation", start=n))
+    msg("4826"); trust = expect(r"trust this folder", start=n, secs=15)
+    attached = open(T + "/attached.txt").read() if os.path.exists(T + "/attached.txt") else ""
+    stopped = open(T + "/stopped.txt").read() if os.path.exists(T + "/stopped.txt") else ""
+    check("Claude refuses the bridged resume -> the session runs claude attach <id> instead",
+          "attach 11111111" in attached and "11111111" not in stopped, (attached, stopped))
+    if trust:
+        tap("k:sub"); time.sleep(1.5)
+    lst = say_and_expect(f"/new {PROJ}/sub claude resume", r"conversations here \(4\)")
+    hp = re.search(r"f:([0-9a-f]{4}):h0", json.dumps(lst or {}))
+    n = len(sent()); tap(f"f:{hp[1]}:h0", message_id=84)
+    check("an idle one asks the PIN to stop it there and resume", expect(r"PIN to stop in the background and resume", start=n))
+    msg("4826"); trust = expect(r"trust this folder", start=n, secs=15)
+    stopped = open(T + "/stopped.txt").read() if os.path.exists(T + "/stopped.txt") else ""
+    check("claude stop <id> ran before claude --resume <id>",
+          "stop 33333333-aaaa-4aaa-8aaa-000000000003" in stopped
+          and "--resume 33333333-aaaa-4aaa-8aaa-000000000003" in open(T + "/new-args.txt").read(), stopped)
+    if trust:
+        tap("k:sub"); time.sleep(1.5)
+    os.remove(T + "/agents.json")
+lst = say_and_expect(f"/new {PROJ}/sub claude resume", r"conversations here \(4\)")
+hp = re.search(r"f:([0-9a-f]{4}):h3", json.dumps(lst or {}))
+if hp:
+    n = len(sent()); tap(f"f:{hp[1]}:h3", message_id=85); expect(r"Send your PIN", start=n); msg("4826")
+    said = expect(r"stopped right away and said", start=n, secs=15)
+    check("an agent that quits at once: its own message reaches the phone",
+          said and "No conversation found with session ID: 55555555" in said["text"] and "Press Enter" not in said["text"], said)
+    time.sleep(1)
+    check("... and the held session is closed", subprocess.run(["tmux", "has-session", "-t", "=ab-sub"], env=ENV,
+                                                               capture_output=True).returncode != 0)
 check("/new in the bridge's own folder refused", say_and_expect(f"/new {ROOT} claude", "AgentBridge's own folder"))
 print("--- /end and /exit from the phone")
 def alive(name): return subprocess.run(["tmux", "has-session", "-t", f"=ab-{name}"], env=ENV, capture_output=True).returncode == 0

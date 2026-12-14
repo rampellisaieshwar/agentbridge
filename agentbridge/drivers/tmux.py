@@ -51,6 +51,16 @@ def agent(name):
     return value if value in AGENTS else "claude"
 
 
+def folder(name):
+    """The folder the session was started in (optional driver function: /new ↩ offers to switch to it)."""
+    r = tmux("display-message", "-p", "-t", pane(name), "#{session_path}")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def set_folder(name, directory):
+    """Nothing to store: tmux keeps the start folder as #{session_path} (see folder)."""
+
+
 def set_agent(name, agent_name):
     tmux("set-option", "-t", pane(name), "@ab_agent", agent_name)
 

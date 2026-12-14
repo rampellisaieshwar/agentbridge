@@ -733,7 +733,7 @@ def watch_command(command, rest):
 # PIN message is deleted from the chat, and phone turns in that session skip the block list
 # (except policy.NEVER_UNLOCKED) until /lock or the time runs out.
 
-PIN_WAIT = {}           # {"session", "minutes", "t"} or {"start": (agent, folder), "t"} while the bot waits for the PIN
+PIN_WAIT = {}           # {"session", "minutes", "t"} or {"start": (agent, folder, resume), "t"} while the bot waits for the PIN
 PIN_TRIES, PIN_PAUSE = 3, 15 * 60
 LOCK_NOTICE = set()     # sessions whose unlock we already announced as active
 
@@ -984,6 +984,8 @@ async def end_tap(token, choice):
 # ---- /new: start a session from the phone -------------------------------------
 
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex", "agy": "agy (Antigravity)"}
+RESUME_WORDS = ("resume", "continue", "last")  # /new <folder> claude resume
+HPAGE = 8  # past conversations per page
 PICKERS = {}   # id -> {"path", "dirs", "page", "agent"}: one folder browser or agent picker message
 STARTING = {}  # session name -> deadline: only a session the phone just started may get "Enter"
 NAME_WAIT = {}  # {"pid", "t"} while the bot waits for a new folder's name (➕ New folder)
@@ -1046,10 +1048,15 @@ def picker_view(pid):
     """(text, keyboard) of a picker: folders to open, or the agent choice once a folder is chosen."""
     p = PICKERS[pid]
     shown = p["path"] or "Drives"
+    if p.get("history") is not None:
+        return history_view(pid)
     if p.get("choosing"):
-        rows = [[{"text": label, "callback_data": f"f:{pid}:a:{name}"}] for name, label in AGENT_NAMES.items()]
+        rows = [[{"text": f"🆕 {label}", "callback_data": f"f:{pid}:a:{name}"},
+                 {"text": f"↩ Resume {label.split()[0]}", "callback_data": f"f:{pid}:r:{name}"}]
+                for name, label in AGENT_NAMES.items()]
         rows.append([{"text": "◀ Back", "callback_data": f"f:{pid}:back"}])
-        return f"📂 {shown}\nWhich agent should start here?", rows
+        return (f"📂 {shown}\nWhich agent should start here? 🆕 = new conversation, "
+                "↩ = continue the last one", rows)
     try:
         p["dirs"] = list_dirs(p["path"])
         problem = ""
@@ -1079,11 +1086,96 @@ def picker_view(pid):
     return f"📂 {shown}\n{count}. Tap a folder to open it, use this one, or make a new one.{problem}", rows
 
 
+def ago(when):
+    secs = max(0, time.time() - when)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= size:
+            return f"{int(secs // size)}{unit} ago" if unit != "d" or secs < 7 * 86400 else \
+                time.strftime("%b %d", time.localtime(when))
+    return "just now"
+
+
+def live_here(agent, folder):
+    """Bridged sessions already running this agent in this folder (a 2nd copy of a conversation
+    clashes: Codex refuses it, agy warns)."""
+    where = getattr(tmuxctl, "folder", None)
+    if not where:
+        return []
+    return [n for n in tmuxctl.shared_names()
+            if tmuxctl.agent(n) == agent and where(n) and history_norm(where(n)) == history_norm(folder)]
+
+
+def open_history(pid, agent):
+    from . import history
+    p = PICKERS[pid]
+    from . import cli
+    convs = history.conversations(agent, p["path"])
+    binary = cli.agent_binary(agent) if agent == "claude" and convs else None
+    background = history.claude_background(cli.windows_agent_command([binary, "agents", "--json"])) if binary else {}
+    for c in convs:
+        if c["id"] in background:
+            c["bg"] = background[c["id"]]
+    p.update(history=convs, hagent=agent, hpage=0, live=live_here(agent, os.path.realpath(p["path"])))
+
+
+def history_view(pid):
+    p = PICKERS[pid]
+    agent, convs, label = p["hagent"], p["history"], AGENT_NAMES[p["hagent"]].split()[0]
+    rows = [[{"text": f"🟢 Switch to {name} (open now)", "callback_data": f"f:{pid}:s{i}"}]
+            for i, name in enumerate(p["live"])]
+    if not convs:
+        rows.append([{"text": f"↩ Try {label}'s last one anyway", "callback_data": f"f:{pid}:hl"}])
+        rows.append([{"text": f"🆕 New {label} conversation", "callback_data": f"f:{pid}:a:{agent}"}])
+        rows.append([{"text": "◀ Back", "callback_data": f"f:{pid}:back"}])
+        return (f"📂 {p['path']}\nNo earlier {label} conversations found in this folder."
+                + ("\nOne is open now: switch to it." if p["live"] else ""), rows)
+    pages = -(-len(convs) // HPAGE)
+    p["hpage"] = min(p["hpage"], pages - 1)
+    first = p["hpage"] * HPAGE
+    lines = []
+    for i, c in enumerate(convs[first:first + HPAGE], first):
+        moon = "🌙 " if c.get("bg") else ""
+        lines.append(f"{i + 1}. {moon}{ago(c['when'])} · {history_one(c['title'], 90)}")
+        rows.append([{"text": f"{i + 1}. {moon}{history_one(c['title'], 34)}", "callback_data": f"f:{pid}:h{i}"}])
+    nav = []
+    if p["hpage"] > 0:
+        nav.append({"text": "◀ Newer", "callback_data": f"f:{pid}:p{p['hpage'] - 1}"})
+    if p["hpage"] < pages - 1:
+        nav.append({"text": "Older ▶", "callback_data": f"f:{pid}:p{p['hpage'] + 1}"})
+    if nav:
+        rows.append(nav)
+    rows.append([{"text": "◀ Back", "callback_data": f"f:{pid}:back"}])
+    if any(c.get("bg") for c in convs):
+        lines.append("\n🌙 = running in Claude's own background (claude agents). If it is idle it is "
+                     "stopped there and resumed here; if it is still working it is attached as it is "
+                     "(then its approvals show on the screen, /log, not as phone buttons).")
+    live = ("\n🟢 Already open: " + ", ".join(p["live"]) + ". Switch to it rather than opening a "
+            "conversation twice." if p["live"] else "")
+    return (f"📂 {p['path']}\n↩ {label} conversations here ({len(convs)}), newest first. "
+            f"Tap one to continue it:\n\n" + "\n".join(lines) + live, rows)
+
+
+def history_norm(path):
+    from . import history
+    return history.norm(path)
+
+
+def history_idle(entry):
+    from . import history
+    return history.idle_background(entry)
+
+
+def history_one(title, width):
+    return title if len(title) <= width else title[:width - 1] + "…"
+
+
 def picker_tap(pid, op):
-    """A button on a picker. Returns (toast, start) where start is (agent, folder) to begin a session."""
+    """A button on a picker. Returns (toast, start) where start is (agent, folder, resume) to begin a session."""
     p = PICKERS.get(pid)
     if not p:
         return "This picker expired. Send /new again.", None
+    if p.get("history") is not None:
+        return history_tap(pid, op)
     if op == "up":
         p.update(path=parent(p["path"]), page=0)
     elif op == "back":
@@ -1094,11 +1186,16 @@ def picker_tap(pid, op):
         say(f"📁 Send the new folder's name. It is made in {p['path']}. (Waiting 2 min; a /command cancels.)")
         return "Send the folder name", None
     elif op == "use":
-        if p["agent"]:
-            return "", (p["agent"], p["path"])
-        p["choosing"] = True
-    elif op.startswith("a:") and op[2:] in AGENT_NAMES and p.get("choosing"):
-        return "", (op[2:], p["path"])
+        if p["agent"] and p.get("resume"):
+            open_history(pid, p["agent"])
+        elif p["agent"]:
+            return "", (p["agent"], p["path"], False)
+        else:
+            p["choosing"] = True
+    elif op[:2] == "a:" and op[2:] in AGENT_NAMES and p.get("choosing"):
+        return "", (op[2:], p["path"], False)
+    elif op[:2] == "r:" and op[2:] in AGENT_NAMES and p.get("choosing"):
+        open_history(pid, op[2:])
     elif re.fullmatch(r"p\d+", op):
         p["page"] = int(op[1:])
     elif re.fullmatch(r"d\d+", op) and int(op[1:]) < len(p["dirs"]):
@@ -1109,10 +1206,40 @@ def picker_tap(pid, op):
     return "", None
 
 
+def history_tap(pid, op):
+    """A button on the list of past conversations."""
+    p = PICKERS[pid]
+    agent = p["hagent"]
+    if op == "back":
+        p.update(history=None, choosing=True, agent=None, resume=False)
+    elif op == "hl":
+        return "", (agent, p["path"], True)
+    elif op[:2] == "a:" and op[2:] == agent:
+        return "", (agent, p["path"], False)
+    elif re.fullmatch(r"h\d+", op) and int(op[1:]) < len(p["history"]):
+        c = p["history"][int(op[1:])]
+        bg = c.get("bg")
+        # idle in the background: stop it there and resume it here, bridged (phone approvals work).
+        # Still working: never stopped; the session opens it with `claude attach` (see cli.hold_on_error).
+        return "", (agent, p["path"], c["id"], c["title"], bool(bg) and history_idle(bg))
+    elif re.fullmatch(r"s\d+", op) and int(op[1:]) < len(p["live"]):
+        name = p["live"][int(op[1:])]
+        if name not in tmuxctl.shared_names():
+            return f"{name} is no longer running.", None
+        return "", ("switch", name)
+    elif re.fullmatch(r"p\d+", op):
+        p["hpage"] = int(op[1:])
+    else:
+        return "That button is out of date.", None
+    return "", None
+
+
 def new_command(rest):
-    """/new  -> folder browser.  /new <folder> [claude|codex|agy]  -> start (or ask which agent)."""
+    """/new  -> folder browser.  /new <folder> [claude|codex|agy] [resume]  -> start (or ask which agent)."""
     words = rest.split()
-    agent = None
+    agent, resume = None, False
+    if words and words[-1].lower() in RESUME_WORDS and len(words) > 1 and words[-2].lower() in AGENT_NAMES:
+        resume = bool(words.pop())
     if words and words[-1].lower() in AGENT_NAMES:
         agent = words.pop().lower()
     elif words and words[0].lower() in AGENT_NAMES:
@@ -1121,6 +1248,7 @@ def new_command(rest):
     if not folder:
         start = "" if sys.platform == "win32" else os.path.expanduser("~")
         pid = new_picker(start, agent)
+        PICKERS[pid]["resume"] = resume
         text, rows = picker_view(pid)
         return say(text, buttons=rows)
     folder = os.path.expanduser(folder)
@@ -1128,6 +1256,15 @@ def new_command(rest):
         folder = os.path.join(os.path.expanduser("~"), folder)
     if not os.path.isdir(folder):
         return say(f"No such folder: {folder}\nSend /new alone to pick one by tapping.")
+    if agent and resume:
+        from . import cli
+        problem = cli.phone_folder_problem(folder)
+        if problem:
+            return say(problem)
+        pid = new_picker(os.path.realpath(folder), agent)
+        open_history(pid, agent)
+        text, rows = picker_view(pid)
+        return say(text, buttons=rows)
     if agent:
         return ask_pin_to_start(agent, os.path.realpath(folder))
     pid = new_picker(os.path.realpath(folder))
@@ -1136,7 +1273,7 @@ def new_command(rest):
     return say(text, buttons=rows)
 
 
-def ask_pin_to_start(agent, folder):
+def ask_pin_to_start(agent, folder, resume=False, title="", stop_first=False):
     """Starting a session from the phone always needs the PIN (deleted from the chat at once)."""
     from . import cli
     problem = cli.phone_folder_problem(folder)
@@ -1147,16 +1284,24 @@ def ask_pin_to_start(agent, folder):
         return say(blocked.replace("PIN actions", "Starting sessions").replace(
             "first: agb pin", "first (starting a session from the phone needs it): agb pin"))
     PIN_WAIT.clear()
-    PIN_WAIT.update(start=(agent, folder), t=time.time())
-    say(f"🔑 Send your PIN to start {AGENT_NAMES[agent]} in {folder}. "
+    PIN_WAIT.update(start=(agent, folder, resume, stop_first), t=time.time())
+    if resume is True:
+        what = f"resume your last {AGENT_NAMES[agent]} conversation"
+    elif resume:
+        what = (f"{'stop in the background and ' if stop_first else ''}"
+                f"resume the {AGENT_NAMES[agent]} conversation “{history_one(title, 60)}”")
+    else:
+        what = f"start {AGENT_NAMES[agent]}"
+    say(f"🔑 Send your PIN to {what} in {folder}. "
         "The message is deleted right away. (Waiting 2 min.)")
 
 
-async def start_session(agent, folder):
+async def start_session(agent, folder, resume=False, stop_first=False):
     from . import cli  # lazy: cli imports the bridge for `agb bridge`
-    note(f"Starting {AGENT_NAMES[agent]} in {folder}…")
+    note(f"{'Resuming a' if resume else 'Starting'} {AGENT_NAMES[agent]}"
+         f"{' conversation' if resume else ''} in {folder}…")
     try:
-        name, error = await asyncio.to_thread(cli.start_for_phone, agent, folder)
+        name, error = await asyncio.to_thread(cli.start_for_phone, agent, folder, resume, stop_first)
     except Exception as exc:  # a task's error would otherwise vanish silently
         log.exception("starting a session from the phone failed")
         return say(f"Could not start the session: {type(exc).__name__}: {exc}")
@@ -1164,28 +1309,43 @@ async def start_session(agent, folder):
         return say(error)
     kv_set("active", name)
     STARTING[name] = time.time() + 600
-    await wait_ready(name)
+    await wait_ready(name, resume)
 
 
-async def wait_ready(name):
+async def wait_ready(name, resume=False):
     """Tell the phone when the new session can take a message, or show what it is asking."""
     for _ in range(40):
         await asyncio.sleep(0.5)
         state = tmuxctl.state(name)
         if state == "gone":
             STARTING.pop(name, None)
-            return say(f"[{name}] The session ended right after starting.")
+            return say(f"[{name}] The session ended right after starting."
+                       + (" The conversation may be gone or open in another window: "
+                          "try /new again, or start a new one (🆕)." if resume else ""))
         if state == "idle":
             STARTING.pop(name, None)
             return say(f"[{name}] Ready: {tmuxctl.agent(name)}. It is now the active session: "
                        "type your task.")
         screen = tmuxctl.capture(name, 0)
+        if cli_hold_mark() in screen:  # the agent quit at once: show why, then close the session
+            STARTING.pop(name, None)
+            lines = [l for l in screen.strip().splitlines() if l.strip() and cli_hold_mark() not in l][-12:]
+            await asyncio.to_thread(tmuxctl.kill, name)
+            if kv_get("active") == name:
+                kv_set("active", "")
+            return say(f"[{name}] It stopped right away and said:\n"
+                       + "\n".join(lines))
         if "trust" in screen.lower():
             lines = [l for l in screen.strip().splitlines() if l.strip()][-14:]
             return say(f"[{name}] It asks whether to trust this folder:\n" + "\n".join(lines),
                        buttons=[[{"text": "✅ Trust (Enter)", "callback_data": f"e:{name}"},
                                  {"text": "✖ Cancel", "callback_data": f"k:{name}"}]])
     return say(f"[{name}] Started, now {tmuxctl.state(name)}. /log shows its screen.")
+
+
+def cli_hold_mark():
+    from . import cli
+    return cli.HOLD_MARK
 
 
 async def starting_tap(action, name):
@@ -1206,6 +1366,7 @@ async def starting_tap(action, name):
 HELP = """/list  sessions
 /new  start a session: tap through folders (or ➕ New folder), then pick the agent
 /new <folder> [claude|codex|agy]  start one directly (folder from your home, ~ works)
+/new <folder> <agent> resume  pick one of that agent's past conversations there (or tap ↩ in /new)
 /use <name>  pick the active session
 /end [name]  close a session (the agent quits; asks first). /exit works too
 /watch <name>|all  get that session's replies here
@@ -1542,15 +1703,24 @@ async def handle_tg_callback(client, q):
             await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
                           text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
         return
-    fm = re.fullmatch(r"([0-9a-f]{4}):(up|back|use|mk|p\d+|d\d+|a:[a-z]+)", arg) if action == "f" else None
+    fm = re.fullmatch(r"([0-9a-f]{4}):(up|back|use|mk|hl|p\d+|d\d+|h\d+|s\d+|[ar]:[a-z]+)", arg) if action == "f" else None
     if fm:
         toast, start = picker_tap(fm[1], fm[2])
         await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], **({"text": toast} if toast else {}))
-        if start:
+        if start and start[0] == "switch":
             PICKERS.pop(fm[1], None)
+            kv_set("active", start[1])
             if message.get("message_id"):
                 await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
-                              text=f"📂 {start[1]}\n→ {AGENT_NAMES[start[0]]}")
+                              text=f"→ Switched to {start[1]}")
+            say(f"[{start[1]}] It is now the active session: type your task.")
+        elif start:
+            PICKERS.pop(fm[1], None)
+            how = {True: " (last conversation)", False: ""}.get(start[2], f" ↩ {history_one(start[3], 60)}"
+                                                                if len(start) > 3 else "")
+            if message.get("message_id"):
+                await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                              text=f"📂 {start[1]}\n→ {AGENT_NAMES[start[0]]}{how}")
             ask_pin_to_start(*start)
         elif fm[1] in PICKERS and message.get("message_id"):
             text, rows = picker_view(fm[1])
