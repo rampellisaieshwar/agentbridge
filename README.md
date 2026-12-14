@@ -132,6 +132,7 @@ Send these in the paired Telegram chat (also shown by `/help`):
 | `/stop` | Send `Esc` to the active session. |
 | `/mode auto\|manual` | Switch permission mode (Claude sessions only, when idle). |
 | `/queue <text>` | Queue a message; it is sent when the agent finishes its current turn. |
+| *(any text while busy)* | Claude: typed into Claude's own queue at once (it reads it at its next step), with a **Stop & do this now** button. Codex / agy: held, with **Queue**, **Stop & send** and **Cancel** buttons. |
 | `y <id>` / `n <id>` | Allow or deny a pending approval by its 4-character id, e.g. `y a12f` (or tap the inline buttons). |
 | `/help` | List the commands. |
 | `/send` | Send previously attached photos/files without adding text. |

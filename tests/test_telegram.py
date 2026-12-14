@@ -438,13 +438,16 @@ else:
     CAT_ARGS = " -c 'import os; [os.write(1, d) for d in iter(lambda: os.read(0, 1024), b\"\")]'"
 CKEYS = T + "/claude-keys.txt"
 IDLE = "─" * 50 + "\n❯ \n" + "─" * 50 + "\n  ⏸ manual mode on · ? for shortcuts\n"
-def claude_pane(screen=IDLE):
-    """Looks like an idle Claude (process 'claude', input box) and records what the bridge types."""
+def claude_pane(screen=IDLE, prog="claude"):
+    """Looks like an idle Claude (process 'claude', input box) and records what the bridge types.
+    prog="codex": the same, as a Codex session."""
     open(T + "/claude-screen.txt", "w").write(screen)
     if os.path.exists(CKEYS): os.remove(CKEYS)
-    cmd = f"clear; cat {T}/claude-screen.txt; stty raw -echo; exec {BIN}/claude{CAT_ARGS} > {CKEYS}"
+    cmd = f"clear; cat {T}/claude-screen.txt; stty raw -echo; exec {BIN}/{prog}{CAT_ARGS} > {CKEYS}"
     subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
     subprocess.run(["tmux", "new-session", "-d", "-s", "ab-img", "-x", "120", "-y", "20", cmd], env=ENV)
+    if prog != "claude":
+        subprocess.run(["tmux", "set-option", "-t", "=ab-img:", "@ab_agent", prog], env=ENV)
     time.sleep(0.6)
 def enters(k): return k.count("\r") + k.count("\n")  # the raw pane may record Enter as either
 def typed(secs=8):
@@ -485,7 +488,9 @@ keys = typed(10)
 check("album: one message with every photo", "both of these" in keys
       and sorted(sent_files(keys)) == ["JPEGDATA-a1", "JPEGDATA-a2"] and enters(keys) == 1, repr(keys[-300:]))
 claude_pane("Working… (esc to interrupt)\n"); n = len(sent()); photo("b1", caption="now")
-check("busy session: refused, files kept", expect("Your files stay attached", start=n))
+keys = typed()
+check("busy Claude: photo goes straight into Claude's queue", "now" in keys and sent_files(keys) == ["JPEGDATA-b1"]
+      and expect("In Claude's queue", start=n), repr(keys[-120:]))
 n = len(sent()); photo("big", caption="x", size=25 * 1024 * 1024)
 check("over 20 MB refused", expect("over 20 MB", start=n))
 check("caption starting with ! refused", (claude_pane(), photo("bang", caption="!rm -rf x"),
@@ -526,8 +531,93 @@ check("over 5 minutes refused", expect("over 5 minutes", start=n))
 claude_pane("Working… (esc to interrupt)\n"); n = len(sent()); voice("v5", "later please")
 m = expect("Heard", start=n, secs=10); vid = re.search(r"v:([0-9a-f]{4}):s", json.dumps(m or {}))[1] if m else "0000"
 k = len(sent("answerCallbackQuery")); tap(f"v:{vid}:s")
-check("busy session: Send waits, tap again later", expect("Tap Send again", "answerCallbackQuery", k))
+keys = typed()
+check("busy Claude: Send puts the voice note in Claude's queue", "later please" in keys
+      and expect("In Claude's queue", "answerCallbackQuery", k), repr(keys[-80:]))
 os.remove(RUN + "/voice.json")
+subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
+
+print("--- a message for a busy session")
+def pane_shows(screen):
+    """Redraw the fake pane without touching what it records (raw tty: no newline translation)."""
+    tty = subprocess.run(["tmux", "display-message", "-p", "-t", "=ab-img:", "#{pane_tty}"], env=ENV,
+                         capture_output=True, text=True).stdout.strip()
+    with open(tty, "w") as f:
+        f.write("\x1b[2J\x1b[H" + screen.replace("\n", "\r\n"))
+    time.sleep(0.3)
+def keys_now():
+    return open(CKEYS, errors="replace").read() if os.path.exists(CKEYS) else ""
+BUSY = "Working… (esc to interrupt)\n"
+def busy_ask(text, pattern="Busy right now"):
+    n = len(sent()); msg(text); m = expect(pattern, start=n)
+    hid = re.search(r"b:([0-9a-f]{4}):", json.dumps(m or {}))
+    return m, hid[1] if hid else "0000"
+
+print("    Claude: straight into its own queue")
+claude_pane(BUSY); say_and_expect("/use img", "Active session: img")
+m, hid = busy_ask("also update the README", "In Claude's queue")
+keys = typed()
+check("busy Claude: typed into Claude's own queue at once (one line, Enter, no Esc)",
+      "also update the README" in keys and enters(keys) == 1 and "\x1b" not in keys, repr(keys[-80:]))
+buttons = json.dumps((m or {}).get("reply_markup"), ensure_ascii=False)
+check("busy Claude: phone told, one button: Stop & do this now", m and "Stop & do this now" in buttons
+      and "Queue" not in buttons and "Cancel" not in buttons, m)
+k = len(sent("editMessageText")); tap(f"b:{hid}:s", text=m["text"] if m else "")
+check("Stop & do this now: one Esc, the text is not typed again",
+      expect("stopped: Claude takes your message now", "editMessageText", k)
+      and keys_now().endswith("\x1b") and keys_now().count("also update the README") == 1, repr(keys_now()[-80:]))
+n = len(sent("answerCallbackQuery")); tap(f"b:{hid}:s")
+check("a used button: no longer waiting", expect("no longer waiting", "answerCallbackQuery", n))
+claude_pane(BUSY); m, hid = busy_ask("and the changelog", "In Claude's queue"); typed()
+pane_shows(IDLE); k = len(sent("editMessageText")); tap(f"b:{hid}:s", text=m["text"] if m else "")
+check("Stop after Claude finished: no Esc, told it already went in",
+      expect("it had finished", "editMessageText", k) and "\x1b" not in keys_now(), repr(keys_now()[-40:]))
+claude_pane("Do you want to proceed?\n❯ 1. Yes\n  2. No\nesc to cancel\n"); n = len(sent()); msg("hello")
+check("Claude on a permission prompt: still refused, nothing typed", expect("waiting on a prompt", start=n)
+      and typed(1) == "")
+
+print("    other agents: held, with Queue / Stop & send / Cancel")
+if sys.platform == "darwin":
+    _sh.copy(BIN + "/claude", BIN + "/codex")
+    subprocess.run(["codesign", "--force", "-s", "-", BIN + "/codex"], capture_output=True)
+elif not os.path.exists(BIN + "/codex"):
+    os.symlink(os.path.realpath(sys.executable), BIN + "/codex")
+CODEX_IDLE = "› \n\n  ? for shortcuts\n"
+claude_pane(BUSY, "codex")
+m, hid = busy_ask("then run the tests")
+buttons = json.dumps((m or {}).get("reply_markup"), ensure_ascii=False)
+check("busy Codex: held with Queue / Stop & send / Cancel, nothing typed",
+      m and all(b in buttons for b in ("Queue", "Stop & send", "Cancel")) and "Add now" not in buttons
+      and typed(1) == "", m)
+k = len(sent("editMessageText")); tap(f"b:{hid}:q", text=m["text"] if m else "")
+check("Queue: nothing typed while busy", expect("queued: it goes in", "editMessageText", k) and typed(2) == "")
+pane_shows(CODEX_IDLE)
+httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": open(RUN + "/hook_token").read().strip()},
+           json={"session": "img", "event": "Stop", "payload": {"last_assistant_message": "finished"}}, timeout=10)
+keys = typed(10)
+check("Queue: delivered after the Stop hook", "then run the tests" in keys and enters(keys) == 1, repr(keys[-80:]))
+
+claude_pane(BUSY, "codex"); m, hid = busy_ask("stop that, do the docs instead")
+k = len(sent("editMessageText")); tap(f"b:{hid}:s", text=m["text"] if m else "")
+t0 = time.time()
+while time.time() - t0 < 5 and "\x1b" not in keys_now():
+    time.sleep(0.1)
+check("Stop & send: Esc pressed first, text not yet typed", keys_now() == "\x1b", repr(keys_now()))
+pane_shows(CODEX_IDLE)
+keys = typed(10)
+check("Stop & send: sent once the input box is back", keys.startswith("\x1b") and "do the docs instead" in keys
+      and enters(keys) == 1, repr(keys[-80:]))
+check("Stop & send: message marked", expect("stopped, then sent", "editMessageText", k, secs=10))
+
+claude_pane(BUSY, "codex"); m, hid = busy_ask("never mind")
+k = len(sent("editMessageText")); tap(f"b:{hid}:c", text=m["text"] if m else "")
+check("Cancel: nothing typed, message marked", expect("cancelled", "editMessageText", k) and typed(2) == "")
+
+claude_pane(BUSY, "codex"); m, hid = busy_ask("whenever you can")
+pane_shows(CODEX_IDLE); k = len(sent("editMessageText")); tap(f"b:{hid}:q", text=m["text"] if m else "")
+keys = typed()
+check("it finished before the tap: Queue just sends", "whenever you can" in keys
+      and expect("sent \\(it had finished\\)", "editMessageText", k), repr(keys[-80:]))
 subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
 
 print("--- agy permission prompts (screen based)")

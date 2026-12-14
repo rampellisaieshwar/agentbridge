@@ -956,6 +956,16 @@ def end_command(name):
                          {"text": "✖ Keep it", "callback_data": f"z:{token}:c"}]])
 
 
+async def _stop_tap(client, chat, message, session, text):
+    if message.get("message_id"):
+        await tg_call(client, "editMessageText", chat_id=chat, message_id=message["message_id"],
+                      text=(message.get("text", "") + "\n\n→ stopping…")[:4096])
+    done = await stop_and_send(session, text)
+    if message.get("message_id"):
+        await tg_call(client, "editMessageText", chat_id=chat, message_id=message["message_id"],
+                      text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
+
+
 async def _end_now(token):
     say(await end_tap(token, "e"))
 
@@ -1385,6 +1395,8 @@ Voice notes (if turned on with agb voice-setup): you see what was heard, then ta
 y <id> / n <id>  answer an approval
 Claude's questions arrive with a button per option, plus "Type my own".
 Any other text goes to the active session when idle.
+Sent while it is busy: Claude puts it in its own queue (button: Stop & do this now);
+other agents: buttons to Queue, Stop & send or Cancel.
 Reply to a [name] message to talk to that session."""
 
 
@@ -1421,6 +1433,8 @@ def warn_send(session, state, reason):
 
 async def deliver(session, text):
     state = tmuxctl.state(session)
+    if state == "busy" and TRANSPORT == "telegram":
+        return await on_busy(session, text)
     if state != "idle":
         warn_send(session, state, REFUSE[state])
         return say(f"[{session}] {REFUSE[state]}")
@@ -1428,15 +1442,128 @@ async def deliver(session, text):
 
 
 async def send_prompt(session, text, confirmation):
+    """confirmation=None: the caller tells the phone itself."""
     try:
         policy.mark_remote(RUN_DIR, session, text)  # block list on for a phone turn
         await asyncio.to_thread(tmuxctl.send_text, session, text)
     except (OSError, subprocess.SubprocessError) as exc:
         warn_send(session, "idle", f"terminal send failed ({type(exc).__name__})")
         return say(f"[{session}] Could not confirm the send. Check the session before retrying.")
-    note(f"[{session}] {confirmation}")
+    if confirmation:
+        note(f"[{session}] {confirmation}")
     asyncio.create_task(check_hooks_heard(session, time.time()))
     return True
+
+
+# ---- a message for a busy session ------------------------------------------------------
+# Claude: typed straight into its own queue, so it shows at the terminal too (Claude Code 2.1:
+#   "Queued", read at its next step). One button, Stop & do this now = Esc: Claude then
+#   interrupts and takes the queued message itself (tested), so it is never typed twice.
+# Other agents (their queues are untested): held here, and the phone picks
+#   Queue (the queued table, after the Stop hook, same as /queue),
+#   Stop & send (Esc, wait for the input box, then send; still not free -> queued) or Cancel.
+
+HELD = {}  # id -> {"session", "text", "t"}; text None = already in Claude's queue
+STOP_WAIT = float(os.environ.get("AB_STOP_WAIT", "12"))
+
+
+def _hold(session, text):
+    for old in [k for k, v in HELD.items() if time.time() - v["t"] > ATTACH_TTL]:
+        HELD.pop(old, None)
+    hold_id = secrets.token_hex(2)
+    HELD[hold_id] = {"session": session, "text": text, "t": time.time()}
+    return hold_id
+
+
+async def on_busy(session, text):
+    if tmuxctl.agent(session) != "claude":
+        return hold_for_busy(session, text)
+    if not await send_prompt(session, text, None):
+        return False
+    hold_id = _hold(session, None)
+    say(f"[{session}] ⏳ In Claude's queue: it reads it at its next step.",
+        buttons=[[{"text": "⏹ Stop & do this now", "callback_data": f"b:{hold_id}:s"}]])
+    return True
+
+
+def hold_for_busy(session, text):
+    hold_id = _hold(session, text)
+    preview = text if len(text) <= 300 else text[:300] + "…"
+    first = [{"text": "⏳ Queue", "callback_data": f"b:{hold_id}:q"}]
+    say(f"[{session}] Busy right now. Your message:\n“{preview}”\n\n"
+        "⏳ Queue: it goes in when this task is done.\n"
+        "⏹ Stop & send: stops the task, then sends it.",
+        buttons=[first, [{"text": "⏹ Stop & send", "callback_data": f"b:{hold_id}:s"},
+                         {"text": "✖ Cancel", "callback_data": f"b:{hold_id}:c"}]])
+
+
+def queue_message(session, text):
+    DB.execute("insert into queued(session, body) values(?,?)", (session, text))
+
+
+async def busy_tap(hold_id, choice):
+    """-> (toast, done). done = the line added under the message (buttons gone); None keeps them."""
+    entry = HELD.get(hold_id)
+    if not entry or time.time() - entry["t"] > ATTACH_TTL:
+        HELD.pop(hold_id, None)
+        return "This message is no longer waiting. Send it again.", "expired"
+    if choice == "c":
+        HELD.pop(hold_id, None)
+        return "Cancelled.", "cancelled"
+    session, text = entry["session"], entry["text"]
+    if session not in tmuxctl.shared_names():
+        HELD.pop(hold_id, None)
+        return f"{session} is gone. Nothing was sent.", "not sent: the session is gone"
+    state = tmuxctl.state(session)
+    if text is None:  # already in Claude's queue: Esc makes Claude stop and take it now
+        if state == "idle":
+            HELD.pop(hold_id, None)
+            return "It had finished: your message already went in.", "it had finished: your message went in"
+        if state != "busy":
+            return f"{session}: {REFUSE[state]}", None
+        HELD.pop(hold_id, None)
+        tmuxctl.escape(session)
+        return "Stopped.", "stopped: Claude takes your message now"
+    if state == "idle":  # it finished meanwhile: every choice simply sends
+        HELD.pop(hold_id, None)
+        if await send_prompt(session, text, "Sent."):
+            return "It had finished: sent.", "sent (it had finished)"
+        return "Send unconfirmed. Check the session.", "unconfirmed"
+    if choice == "q":
+        HELD.pop(hold_id, None)
+        queue_message(session, text)
+        return "Queued.", "queued: it goes in when this task is done"
+    if state != "busy":  # a permission prompt or question is open: typing or Esc would answer it
+        return f"{session}: {REFUSE[state]}", None
+    HELD.pop(hold_id, None)  # "s"
+    return "Stopping…", ("stop", session, text)
+
+
+async def stop_and_send(session, text):
+    """Esc, then send once the input box is back. -> the line for the phone."""
+    tmuxctl.escape(session)
+    waited = 0.0
+    while waited < STOP_WAIT:
+        await asyncio.sleep(0.5)
+        waited += 0.5
+        state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
+        if state == "idle":
+            if await send_prompt(session, text, "Stopped, then sent."):
+                return "stopped, then sent"
+            return "stopped; send unconfirmed, check the session"
+        if state in ("gone", "shell"):
+            return f"stopped; not sent: {REFUSE[state]}"
+    queue_message(session, text)
+    asyncio.create_task(deliver_when_idle(session))  # an interrupted turn sends no Stop hook
+    return "Esc sent but it is not free yet: queued, it goes in when it is"
+
+
+async def deliver_when_idle(session, secs=180):
+    t0 = time.time()
+    while time.time() - t0 < secs and session in tmuxctl.shared_names():
+        if tmuxctl.state(session) == "idle":
+            return await deliver_queued(session)
+        await asyncio.sleep(2)
 
 
 HOOK_CHECK_SECS = float(os.environ.get("AB_HOOK_CHECK_SECS", "30"))
@@ -1734,6 +1861,16 @@ async def handle_tg_callback(client, q):
             await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
                           text=(message.get("text", "") + f"\n\n→ {toast}")[:4096])
         return
+    bm = re.fullmatch(r"([0-9a-f]{4}):([qsc])", arg) if action == "b" else None
+    if bm:
+        toast, done = await busy_tap(bm[1], bm[2])
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast)
+        if isinstance(done, tuple):  # Stop & send waits for the agent: do not hold up the poll loop
+            asyncio.create_task(_stop_tap(client, paired, message, *done[1:]))
+        elif done and message.get("message_id"):
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
+        return
     zm = re.fullmatch(r"([0-9a-f]{4}):([ec])", arg) if action == "z" else None
     if zm:
         toast = await end_tap(zm[1], zm[2])
@@ -1913,6 +2050,9 @@ async def send_attachments(text, target):
     # One line: a line break typed into the agent's input box would submit the message early.
     prompt = f"{ask} (Attached from my phone, open with your file tools: {' '.join(paths)})"
     state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
+    if state == "busy" and TRANSPORT == "telegram":
+        ATTACH.clear()  # the message carries the file paths now
+        return await on_busy(session, prompt)
     if state != "idle":
         warn_send(session, state, REFUSE[state])
         return say(f"[{session}] {REFUSE[state]} Your files stay attached: /send when it is free.")
@@ -1997,6 +2137,13 @@ async def voice_tap(voice_id, choice):
         warn_send(session, state, "unsafe voice prompt prefix")
         return "Refused: it starts with a character that could run outside the agent.", "refused"
     state = tmuxctl.state(session) if session in tmuxctl.shared_names() else "gone"
+    if state == "busy":
+        VOICES.pop(voice_id, None)
+        if tmuxctl.agent(session) == "claude":
+            ok = await on_busy(session, text)
+            return ("In Claude's queue.", "in Claude's queue") if ok else ("Send unconfirmed.", "unconfirmed")
+        hold_for_busy(session, text)
+        return f"{session} is busy: choose below.", "busy: see the next message"
     if state != "idle":
         warn_send(session, state, REFUSE[state])
         return f"{session} is {state}. Tap Send again when it is free.", None
