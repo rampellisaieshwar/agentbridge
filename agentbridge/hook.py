@@ -39,6 +39,13 @@ def agy_last_reply(transcript):
     return ""
 
 
+def agy_conversation(p):
+    """agy's conversation id: its transcript lives in .../brain/<id>/... (on Windows with \\)."""
+    import re
+    m = re.search(r"[\\/]brain[\\/]([0-9A-Za-z][0-9A-Za-z_-]{7,63})[\\/]", p.get("transcriptPath") or "")
+    return p.get("conversationId") or (m.group(1) if m else "")
+
+
 def from_agy(p):
     event = p.get("hookEventName", "")
     call = p.get("toolCall") or {}
@@ -53,6 +60,9 @@ def from_agy(p):
             tool_input["file_path"] = path
     out = {"hook_event_name": event, "tool_name": tool, "tool_input": tool_input, "cwd": p.get("cwd"),
            "last_user_input": p.get("lastUserInput") or ""}
+    conversation = agy_conversation(p)
+    if conversation:
+        out["session_id"] = conversation
     if event == "Stop":
         reason = p.get("terminationReason", "")
         if reason == "ERROR" or p.get("error"):
@@ -155,7 +165,34 @@ def permission(session, payload):
                                              "decision": result}}))
 
 
+def weekly_limit(session, event, payload, agent):
+    """After a reply (and at the start): the agent's weekly limit onto the bar. Claude's comes
+    through its status line instead (limits.status_line)."""
+    if event not in ("Stop", "SessionStart"):
+        return
+    try:
+        from agentbridge import limits
+        if agent == "claude" and event == "SessionStart":
+            limits.claude_week(session)
+        elif agent == "codex":
+            shown = limits.cached_week("codex") if event == "SessionStart" else None
+            if shown is None:
+                reading = limits.codex_reading(payload.get("session_id"))
+                shown = limits.cached_week("codex", reading)
+            limits.show(session, shown)
+        elif agent == "agy":
+            if event == "SessionStart":
+                limits.show(session, limits.cached_week("agy"))
+            limits.agy_in_background(session)
+    except Exception:
+        pass
+
+
 def main():
+    if sys.argv[1:] == ["statusline"]:
+        from agentbridge import limits
+        limits.status_line(sys.stdin.buffer.read())
+        return
     session = os.environ.get("AGENTBRIDGE_SESSION")
     if not session:
         return
@@ -178,6 +215,7 @@ def main():
                 pre_tool(session, payload, agy)
             return
     event = payload.get("hook_event_name", "")
+    weekly_limit(session, event, payload, "agy" if agy else AGENT)
     if event == "PreToolUse":
         pre_tool(session, payload)
         return

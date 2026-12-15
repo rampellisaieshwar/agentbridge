@@ -125,9 +125,9 @@ check("agy idle screen: no prompt", tmuxctl.agy_prompt("sagyidle") is None)
 check("mode for agy read from footer", tmuxctl.mode("sagyidle") == "auto", tmuxctl.mode("sagyidle"))
 tmuxctl.style_session("scodexidle", True)
 bar = subprocess.run(["tmux", "show-options", "-v", "-t", "=ab-scodexidle:", "status-left"], capture_output=True, text=True).stdout
-check("bar shows the session's folder, not its ab- name or agent",
+check("bar shows the session's folder, then its agent (not its ab- name)",
       f" {os.path.basename(tmuxctl.folder('scodexidle'))} " in bar and "ab-scodexidle" not in bar
-      and " codex " not in bar, bar)
+      and " codex " in bar, bar)
 subprocess.run(["tmux", "kill-server"])
 
 bad = [n for n, ok in RESULTS if not ok]

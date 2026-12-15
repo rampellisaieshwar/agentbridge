@@ -55,6 +55,21 @@ check("agy: this folder only (URL-encoded, trailing /), no subagents, newest fir
 check("agy: preview used when untitled, on one line", len(a) > 1 and a[1]["title"] == "a preview line two", a)
 check("agy: nanosecond times parsed", len(a) > 1 and a[1]["when"] > 1.7e9, a)
 
+print("--- the name the bar shows, for every agent")
+check("codex: the bar name is its thread name", history.title_of("codex", "01a0-0000-0002", PROJ) == "Named one")
+check("codex: else its title", history.title_of("codex", "01a0-0000-0001", PROJ) == "Old title")
+check("agy: the bar name is its title", history.title_of("agy", "aaaaaaaa-2", PROJ) == "Titled")
+check("agy: else its preview", history.title_of("agy", "aaaaaaaa-1", PROJ) == "a preview line two")
+check("an unknown conversation has no name yet (the bar keeps the session name)",
+      history.title_of("codex", "nope-0000", PROJ) == "" and history.title_of("agy", "nope-0000", PROJ) == ""
+      and history.title_of("claude", "5e1f2c3d-0000-4000-8000-00000000beef", PROJ) == "")
+from agentbridge import hook  # noqa: E402
+for where, path in (("Mac/Linux", "/h/.gemini/antigravity-cli/brain/aaaaaaaa-2/.system_generated/logs/t.jsonl"),
+                    ("Windows", "C:\\Users\\me\\.gemini\\antigravity-cli\\brain\\aaaaaaaa-2\\logs\\t.jsonl")):
+    check(f"agy's hook names its conversation ({where} path)",
+          hook.from_agy({"hookEventName": "Stop", "transcriptPath": path}).get("session_id") == "aaaaaaaa-2")
+check("agy without a transcript: no conversation id", "session_id" not in hook.from_agy({"hookEventName": "Stop"}))
+
 check("unknown agent or missing data: empty list", history.conversations("gpt", PROJ) == []
       and history.conversations("claude", OTHER) == [])
 os.remove(T + "/codex/state_5.sqlite"); open(T + "/codex/state_6.sqlite", "w").write("garbage")

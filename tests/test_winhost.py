@@ -118,6 +118,19 @@ class HostTest(unittest.TestCase):
             time.sleep(.1)
         self.assertIn("ABHOST_TEST_VALUE", winhost.capture(self.name))
         winhost.style_session(self.name, True)
+        # what the bar shows: the folder, the agent beside it, the conversation's name in the middle
+        def bar(key):
+            return winhost._request("get-option", self.name, key).get("value")
+        self.assertEqual(bar("@ab_agent"), "codex")
+        winhost.set_folder(self.name, r"C:\Users\me\WINIT")  # as agb does when it starts the session
+        self.assertEqual(bar("@ab_folder"), r"C:\Users\me\WINIT")
+        self.assertIsNone(bar("@ab_conv"))  # no name yet: the bar shows the session's
+        winhost.set_conv_name(self.name, "Fix the login")
+        self.assertEqual(bar("@ab_conv"), "Fix the login")
+        winhost.set_limit(self.name, "week 96% · resets Wed 16 Dec 20:30", "high")  # beside the agent
+        self.assertEqual(bar("@ab_limit"), "week 96% · resets Wed 16 Dec 20:30")
+        self.assertEqual(bar("@ab_limit_level"), "high")
+        self.assertEqual(winhost.attached(self.name), 0)  # no terminal shows it
         winhost.kill(self.name)
         for _ in range(50):
             if not winhost.alive(self.name):

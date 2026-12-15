@@ -116,13 +116,18 @@ CLICK = "/x/ab click"
 ab.tmuxctl.set_folder("st", "/Users/me/Work/My #1 Proj/"); ab.tmuxctl.set_agent("st", "claude")
 ab.tmuxctl.style_all(True, CLICK); left, right = opt("status-left"), opt("status-right")
 G, R, D = ab.tmuxctl.GREEN, ab.tmuxctl.RED, ab.tmuxctl.DIM
-check("bar: the folder on the left, as on disk (a # kept literal), nothing else",
-      "] My ##1 Proj " in left and ab.tmuxctl.NAME in left and "ab-st" not in left and "claude" not in left, left)
+check("bar: the folder on the left, as on disk (a # kept literal), then the agent",
+      "] My ##1 Proj " in left and ab.tmuxctl.NAME in left and "ab-st" not in left
+      and left.index("My ##1 Proj") < left.index(" claude "), left)
 check("on: ON green, OFF dimmed", lit(right, "ON") == G and lit(right, "OFF") == D, right)
 check("no instruction text", "click" not in left + right, left + right)
 check("shared: the switch says public, green", lit(right, " public") == G and "] private " not in right, right)
-check("the name in the middle, as the phone shows it", "▸ st" in opt("window-status-current-format")
-      and "centre" in opt("status-justify"), opt("window-status-current-format"))
+def middle(): return subprocess.run(["tmux", "display-message", "-p", "-t", "=ab-st:",
+                                    "#{T:window-status-current-format}"], capture_output=True, text=True).stdout
+check("the name in the middle, as the phone shows it, until the conversation has one",
+      "▸ st " in middle() and "centre" in opt("status-justify"), middle())
+ab.tmuxctl.set_conv_name("st", "Fix the login")
+check("then the conversation's name (Claude's session name)", "▸ Fix the login " in middle(), middle())
 ab.tmuxctl.style_all(False, CLICK); right = opt("status-right")
 check("off: OFF red, ON dimmed", lit(right, "OFF") == R and lit(right, "ON") == D, right)
 ab.tmuxctl.set_private("st", True); ab.tmuxctl.style_all(True, CLICK); right = opt("status-right")

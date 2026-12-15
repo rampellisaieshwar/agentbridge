@@ -197,6 +197,14 @@ pub fn attach(name: &str) -> Result<()> {
                             if let (Some(action), MouseEventKind::Down(MouseButton::Left)) =
                                 (action, m.kind)
                             {
+                                if action == "limit" {
+                                    if let Some(bar) = &bar {
+                                        let mut bar = bar.lock().unwrap();
+                                        bar.toggle_limit();
+                                        bar.draw(&mut io::stdout())?;
+                                    }
+                                    continue;
+                                }
                                 click(action, name);
                                 clicked = Some(Instant::now());
                                 if let Some(bar) = &bar {
@@ -286,7 +294,11 @@ fn resize(name: &str, cols: u16, rows: u16, with_bar: bool) -> Result<()> {
 fn status(name: &str) -> Result<Status> {
     let value = request(name, serde_json::json!({"cmd":"status"}))?;
     Ok(Status {
+        agent: value["agent"].as_str().unwrap_or("claude").to_owned(),
         folder: value["folder"].as_str().unwrap_or("").to_owned(),
+        title: value["title"].as_str().unwrap_or("").to_owned(),
+        limit: value["limit"].as_str().unwrap_or("").to_owned(),
+        limit_level: value["limit_level"].as_str().unwrap_or("").to_owned(),
         on: value["on"] == "1",
         private: value["private"] == "1",
     })

@@ -239,6 +239,17 @@ def _on_window_close(callback):
     return handler
 
 
+def set_limit(name, text, level="ok"):
+    """The agent's weekly limit, beside it on the bar (abhost colours it by level)."""
+    _request("set-option", name, "@ab_limit_level", level)
+    _request("set-option", name, "@ab_limit", text)
+
+
+def set_conv_name(name, text):
+    """The conversation's name, shown in the middle of the bar."""
+    _request("set-option", name, "@ab_conv", text)
+
+
 def attached(name):
     """How many windows show this session now (0: e.g. started from the phone, or detached)."""
     try:

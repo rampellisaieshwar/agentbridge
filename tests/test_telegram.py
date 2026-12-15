@@ -1109,6 +1109,36 @@ aid = re.search(r"y:([0-9a-f]{4})", json.dumps(m.get("reply_markup") if m else {
 tap(f"n:{aid[1] if aid else '0000'}"); th.join(15)
 subprocess.run(["tmux", "kill-session", "-t", "=ab-desk"], env=ENV)
 
+print("--- the conversation's name in the middle of the bar")
+NAMED = "5e1f2c3d-0000-4000-8000-0000000a11ce"
+proj_dir = os.path.join(T, "claude-home", "projects", "-x-named")
+os.makedirs(proj_dir, exist_ok=True)
+conv_file = os.path.join(proj_dir, NAMED + ".jsonl")
+with open(conv_file, "w") as f:
+    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "read the work"}, "cwd": "/x/named"}) + "\n")
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-named", "sleep 300"], env=ENV)
+conv_opt = lambda: subprocess.run(["tmux", "show-options", "-v", "-t", "=ab-named:", "@ab_conv"], env=ENV,
+                                  capture_output=True, text=True).stdout.strip()
+hook_as("named", "SessionStart", {"session_id": NAMED, "source": "startup"})
+time.sleep(1.5)
+with open(conv_file, "a") as f:
+    f.write(json.dumps({"type": "ai-title", "aiTitle": "Read the work", "sessionId": NAMED}) + "\n")
+hook_as("named", "Stop", {"session_id": NAMED, "last_assistant_message": "done"})
+for _ in range(30):
+    if conv_opt() == "Read the work":
+        break
+    time.sleep(0.2)
+check("after a turn, Claude's name for the conversation is on the bar", conv_opt() == "Read the work", conv_opt())
+with open(conv_file, "a") as f:
+    f.write(json.dumps({"type": "custom-title", "customTitle": "Shelf #2 plan", "sessionId": NAMED}) + "\n")
+hook_as("named", "Stop", {"session_id": NAMED, "last_assistant_message": "done"})
+for _ in range(30):
+    if conv_opt() == "Shelf ##2 plan":
+        break
+    time.sleep(0.2)
+check("/rename wins, and the bar follows at the next turn (# kept literal)", conv_opt() == "Shelf ##2 plan", conv_opt())
+subprocess.run(["tmux", "kill-session", "-t", "=ab-named"], env=ENV)
+
 print("--- update available")
 os.makedirs(T + "/bin", exist_ok=True)
 open(T + "/bin/new-version", "w").write("#!/bin/sh\necho agentbridge 0.9.0\n"); os.chmod(T + "/bin/new-version", 0o755)

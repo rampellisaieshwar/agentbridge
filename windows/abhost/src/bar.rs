@@ -1,5 +1,5 @@
 //! The bottom bar of `attach`, the same as the tmux status bar on the Mac:
-//! `[folder] .... ▸ name .... [ON][OFF][public|private]`: the folder the session runs in on the
+//! `[folder] agent .... ▸ name .... [ON][OFF][public|private]`: the folder the session runs in on the
 //! left (sessions in one folder show the same), the name the phone uses in the middle.
 //! The last switch says "public" (green) while the phone can see the session and "private"
 //! (red) once it is hidden. The middle shows the name as the phone shows it.
@@ -8,12 +8,19 @@
 //! so nothing the agent does (clear screen, scroll) can reach the bar.
 
 use std::io::Write;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vt100::{Callbacks, Parser, Screen};
 
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct Status {
+    pub agent: String,
     /// the folder the session runs in (empty: not known, the session name is shown)
     pub folder: String,
+    /// the conversation's name (Claude's session name); empty until it has one
+    pub title: String,
+    /// the agent's weekly limit ("week 96% · resets Wed 16 Dec 20:30") and ok / warn / high
+    pub limit: String,
+    pub limit_level: String,
     pub on: bool,
     pub private: bool,
 }
@@ -51,6 +58,7 @@ pub struct Bar {
     pub status: Status,
     parser: Parser<Forward>,
     shown: Option<Screen>,
+    show_limit: bool,
     cols: u16,
     rows: u16,
     /// A selection being dragged (agents that don't select text themselves): anchor, then point.
@@ -61,6 +69,10 @@ const BAR: &str = "48;2;27;37;48;38;2;135;150;165";
 const NAME: &str = "48;2;43;57;71;38;2;231;237;243";
 const GREEN: &str = "48;2;108;191;132;38;2;11;26;16;1";
 const RED: &str = "48;2;217;83;79;38;2;255;255;255;1";
+// the weekly limit beside the agent: grey, amber from 75% used, red from 90%
+const LIMIT_OK: &str = "48;2;27;37;48;38;2;135;150;165";
+const LIMIT_WARN: &str = "48;2;27;37;48;38;2;240;180;41";
+const LIMIT_HIGH: &str = "48;2;27;37;48;38;2;255;107;107;1";
 
 impl Bar {
     /// `cols` x `rows` is the whole terminal; the session gets `session_rows()` of it.
@@ -70,6 +82,7 @@ impl Bar {
             status: Status::default(),
             parser: Parser::new_with_callbacks(session_rows(rows), cols, 0, Forward::default()),
             shown: None,
+            show_limit: false,
             cols,
             rows,
             selection: None,
@@ -194,10 +207,14 @@ impl Bar {
         self.parser.screen().contents().trim().to_owned()
     }
 
+    pub fn toggle_limit(&mut self) {
+        self.show_limit = !self.show_limit;
+    }
+
     /// The parts of the bar: (first column, text, style, what a click on it does).
     fn parts(&self) -> Vec<(u16, String, &'static str, Option<&'static str>)> {
         let s = &self.status;
-        let width = |text: &str| u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+        let width = |text: &str| u16::try_from(text.width()).unwrap_or(u16::MAX);
         let switches = [
             ("on", " ON ", if s.on { GREEN } else { BAR }),
             ("off", " OFF ", if s.on { BAR } else { RED }),
@@ -213,13 +230,42 @@ impl Bar {
         let short = self.name.strip_prefix("ab-").unwrap_or(&self.name);
         let folder = folder_name(&s.folder).unwrap_or(short);
         let room = usize::from(self.cols.saturating_sub(right));
-        let left: String = format!(" {folder} ").chars().take(room).collect();
-        let x = width(&left);
-        parts.push((0, left, NAME, None));
-        // the name in the middle, as the phone shows it (▸ name), when there is room for it
-        let middle = format!(" ▸ {short} ");
-        let start = self.cols.saturating_sub(width(&middle)) / 2;
-        if start > x && start + width(&middle) < self.cols.saturating_sub(right) {
+        // the folder, then the agent (claude, codex, agy) beside it
+        let mut x = 0;
+        let mut room = room;
+        let limit_style = match s.limit_level.as_str() {
+            "high" => LIMIT_HIGH,
+            "warn" => LIMIT_WARN,
+            _ => LIMIT_OK,
+        };
+        let limit = if !self.show_limit {
+            String::new()
+        } else if s.limit.is_empty() {
+            "Weekly usage unavailable ".into()
+        } else {
+            format!("{} ", s.limit)
+        };
+        let agent = format!(" {} ", s.agent);
+        let folder_room = room.saturating_sub(usize::from(width(&agent)) + limit.width());
+        for (text, style, space, action) in [
+            (format!(" {folder} "), NAME, folder_room, None),
+            (agent, BAR, room, Some("limit")),
+            (limit, limit_style, room, None),
+        ] {
+            let text = fit(&text, space.min(room));
+            if text.is_empty() {
+                continue;
+            }
+            let size = width(&text);
+            room -= usize::from(size);
+            parts.push((x, text, style, action));
+            x += size;
+        }
+        let middle = format!(" ▸ {} ", if s.title.is_empty() { short } else { &s.title });
+        let middle = fit(&middle, room);
+        if !middle.trim().is_empty() {
+            let start =
+                ((self.cols - width(&middle)) / 2).clamp(x, x + room as u16 - width(&middle));
             parts.push((start, middle, NAME, None));
         }
         let mut x = self.cols.saturating_sub(right);
@@ -246,7 +292,7 @@ impl Bar {
     /// What a click at this column of the bar's row does: "on", "off" or "private".
     pub fn hit(&self, column: u16) -> Option<&'static str> {
         self.parts().into_iter().find_map(|(x, text, _, action)| {
-            let end = x + text.chars().count() as u16;
+            let end = x + text.width() as u16;
             action.filter(|_| (x..end).contains(&column))
         })
     }
@@ -262,6 +308,19 @@ pub fn after_click(status: &Status, action: &str) -> Option<Status> {
         _ => return None,
     }
     (next != *status).then_some(next)
+}
+
+fn fit(text: &str, mut cells: usize) -> String {
+    text.chars()
+        .take_while(|c| {
+            if let Some(left) = cells.checked_sub(c.width().unwrap_or(0)) {
+                cells = left;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
 }
 
 pub fn session_rows(rows: u16) -> u16 {
@@ -298,7 +357,11 @@ mod tests {
     fn the_bar_survives_whatever_the_session_does() {
         let mut bar = Bar::new("ab-demo", 60, 6);
         bar.status = Status {
+            agent: "claude".into(),
             folder: r"C:\Users\me\Work\WINIT\".into(),
+            title: String::new(),
+            limit: String::new(),
+            limit_level: String::new(),
             on: true,
             private: false,
         };
@@ -314,7 +377,7 @@ mod tests {
             bar.process(chunk);
             drawn(&mut bar, &mut terminal);
             assert!(
-                row(&terminal, 5).starts_with(" WINIT "),
+                row(&terminal, 5).starts_with(" WINIT  claude "),
                 "{}",
                 row(&terminal, 5)
             );
@@ -356,8 +419,59 @@ mod tests {
         assert_eq!(left(&a), " WINIT ");
         assert_eq!(left(&a), left(&b));
         assert!(b.parts().iter().any(|part| part.1 == " ▸ winit-2 "));
+        // the conversation's name, once it has one, replaces the session's in the middle
+        // the weekly limit sits right after the agent, coloured by how much is used
+        b.status.limit = "week 96% · resets Wed 16 Dec 20:30".into();
+        // too narrow for all of it: none of it (never a cut-off time)
+        assert!(!b.parts().iter().any(|part| part.1.contains("week")));
+        b.cols = 80;
+        b.status.agent = "claude".into();
+        b.toggle_limit();
+        b.status.limit_level = "high".into();
+        let parts = b.parts();
+        let agent_at = parts
+            .iter()
+            .position(|part| part.1.trim() == b.status.agent)
+            .unwrap();
+        let limit = &parts[agent_at + 1];
+        assert_eq!(limit.1, "week 96% · resets Wed 16 Dec 20:30 ");
+        assert_eq!(limit.2, LIMIT_HIGH);
+        b.status.limit_level = "ok".into();
+        assert_eq!(b.parts()[agent_at + 1].2, LIMIT_OK);
+        b.toggle_limit();
+        b.status.limit.clear();
+        assert!(!b.parts().iter().any(|part| part.1.contains("week")));
+        b.status.title = "Read the work".into();
+        assert!(b.parts().iter().any(|part| part.1 == " ▸ Read the work "));
+        assert!(!b.parts().iter().any(|part| part.1 == " ▸ winit-2 "));
         // folder not known (older session): its name, without ab-
         assert_eq!(left(&Bar::new("ab-old", 60, 6)), " old ");
+    }
+
+    #[test]
+    fn agent_click_reveals_usage_and_moves_the_title() {
+        for agent in ["claude", "codex", "agy"] {
+            let mut bar = Bar::new("ab-cap", 80, 23);
+            bar.status.folder = "/work/Cap".into();
+            bar.status.agent = agent.into();
+            bar.status.title = "hi".into();
+            bar.status.limit = "week 96% · resets Wed 16 Dec 20:30".into();
+            let agent_col = bar.parts().iter().find(|p| p.1.trim() == agent).unwrap().0;
+            assert_eq!(bar.hit(agent_col + 1), Some("limit"));
+            assert!(!bar.parts().iter().any(|p| p.1.contains("week")));
+            bar.toggle_limit();
+            let parts = bar.parts();
+            let limit = parts.iter().find(|p| p.1.contains("20:30")).unwrap();
+            let title = parts.iter().find(|p| p.1.contains("▸ hi")).unwrap();
+            assert!(title.0 >= limit.0 + limit.1.width() as u16);
+            bar.status.limit.clear();
+            assert!(bar
+                .parts()
+                .iter()
+                .any(|p| p.1.contains("usage unavailable")));
+            bar.toggle_limit();
+            assert!(!bar.parts().iter().any(|p| p.1.contains("unavailable")));
+        }
     }
 
     #[test]
@@ -392,7 +506,11 @@ mod tests {
     #[test]
     fn a_click_shows_its_result_at_once() {
         let s = Status {
+            agent: "codex".into(),
             folder: "/w/demo".into(),
+            title: String::new(),
+            limit: String::new(),
+            limit_level: String::new(),
             on: true,
             private: false,
         };
@@ -407,7 +525,7 @@ mod tests {
         let bar = Bar::new("ab-demo", 60, 20);
         assert_eq!(bar.row(), Some(19));
         let line: Vec<_> = (0..60).filter_map(|x| bar.hit(x).map(|a| (x, a))).collect();
-        assert_eq!(line.first(), Some(&(39, "on")));
+        assert!(line.contains(&(39, "on")));
         assert_eq!(bar.hit(44), Some("off"));
         assert_eq!(bar.hit(59), None);
         assert_eq!(bar.hit(50), Some("private"));

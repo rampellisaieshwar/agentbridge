@@ -22,7 +22,7 @@ else:
 # The contract every driver must meet (tests/test_drivers.py checks it).
 TERMINAL_API = ("names", "alive", "capture", "state", "agent", "set_agent", "send_text", "escape", "press_enter", "mode",
                 "set_mode", "input_lines", "is_private", "set_private", "shared_names", "style_session",
-                "style_all", "agy_prompt", "agy_answer", "new_session", "attach", "attached", "kill", "set_folder", "folder")
+                "style_all", "agy_prompt", "agy_answer", "new_session", "attach", "attached", "kill", "set_folder", "folder", "set_limit")
 SERVICE_API = ("install", "uninstall", "stop", "state", "running", "installed")
 
 if sys.platform == "win32":

@@ -13,6 +13,7 @@ dependencies = [
  "portable-pty",
  "serde",
  "serde_json",
+ "unicode-width",
  "vt100",
  "windows-sys 0.61.2",
 ]

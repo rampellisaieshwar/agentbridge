@@ -44,21 +44,36 @@ def colour_of(word, coloured):
 try:
     real("-L", INNER, "new-session", "-d", "-s", "ab-winit", "-x", "100", "-y", "6", "sleep 120")
     real("-L", INNER, "new-session", "-d", "-s", "ab-winit-2", "-x", "100", "-y", "6", "sleep 120")
-    for name in ("winit", "winit-2"):
-        t.set_folder(name, "/Users/me/Downloads/WINIT")
+    for name, agent in (("winit", "claude"), ("winit-2", "codex")):
+        t.set_folder(name, "/Users/me/Downloads/WINIT"); t.set_agent(name, agent)
     t.style_session("winit-2", True)
     t.set_private("winit", False); t.style_session("winit", True)
     plain, coloured = bar(100)
-    check("left: the folder as on disk, no ab- name, no agent", plain.startswith(" WINIT ")
-          and "ab-winit" not in plain and "claude" not in plain, plain)
+    check("left: the folder as on disk, then the agent; no ab- name", plain.startswith(" WINIT  claude ")
+          and "ab-winit" not in plain, plain)
     second = real("-L", INNER, "display-message", "-p", "-t", "=ab-winit-2:", "#{T:status-left}").stdout
     check("a 2nd session in the same folder shows the same folder (the middle tells them apart)",
-          __import__("re").sub(r"#\[[^\]]*\]", "", second).strip() == "WINIT" and "▸ winit-2" in
+          __import__("re").sub(r"#\[[^\]]*\]", "", second).split() == ["WINIT", "codex"] and "winit-2" in
           real("-L", INNER, "show-options", "-v", "-t", "=ab-winit-2:", "window-status-current-format").stdout, second)
+    check("before the conversation has a name, the middle shows the session's", "▸ winit " in plain, plain)
+    t.set_conv_name("winit", "Read the work #1")
+    named, _ = bar(100)
+    check("once it has one, the conversation's name is in the middle (# shown as is)",
+          "▸ Read the work #1 " in named and 30 < named.index("▸") < 60, named)
     check("shared session: switch says public, in green", plain.rstrip().endswith("public")
           and colour_of("public", coloured) == "green", plain)
     check("the name sits in the middle, as the phone shows it", "▸ winit" in plain
           and 30 < plain.index("▸ winit") < 60, plain)
+    t.set_limit("winit", "week 96% · resets Wed 16 Dec 20:30", "high")
+    t.set_conv_name("winit", "hi")
+    t.toggle_limit("winit")
+    expanded, _ = bar(80)
+    check("at 80 columns the title follows the complete reset time",
+          "20:30" in expanded and expanded.find("▸ hi") > expanded.find("20:30")
+          and expanded.rstrip().endswith("public"), expanded)
+    t.toggle_limit("winit")
+    collapsed, _ = bar(80)
+    check("click again hides usage and keeps the title", "week" not in collapsed and "▸ hi" in collapsed)
     switch_at = plain.rstrip().rfind("public")
     t.set_private("winit", True); t.style_session("winit", True)
     plain, coloured = bar(100)
@@ -66,6 +81,7 @@ try:
           and colour_of("private", coloured) == "red", plain)
     check("the switch does not move when clicked", plain.rstrip().rfind("private") + len("private")
           == switch_at + len("public"), plain)
+    t.tmux("set-option", "-u", "-t", t.pane("winit"), "@ab_conv")
     t.set_private("winit", False); t.style_session("winit", False)
     plain, coloured = bar(70)
     check("bridge OFF, narrow terminal: still public/green, name still there",

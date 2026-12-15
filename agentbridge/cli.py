@@ -83,12 +83,12 @@ def windows_agent_command(argv):
     return argv
 
 
-def hook_command():
+def hook_command(*args):
     path = launcher("agentbridge-hook")
     if sys.platform == "win32":
         argv = [path] if path.lower().endswith(".exe") else [sys.executable, "-m", "agentbridge.hook"]
-        return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + _powershell_encoded(argv)
-    return f"'{path}'"
+        return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + _powershell_encoded([*argv, *args])
+    return " ".join([f"'{path}'", *args])
 
 
 def render_hooks():
@@ -102,7 +102,9 @@ def render_hooks():
         hooks[event] = [{"hooks": [handler]}]
     path = os.path.join(RUN_DIR, "claude-hooks.json")
     with open(path, "w") as f:
-        json.dump({"hooks": hooks, **delegation_rules()}, f, indent=1)
+        # the status line puts Claude's weekly limit on the bar (and still runs the user's own)
+        json.dump({"hooks": hooks, "statusLine": {"type": "command", "command": hook_command("statusline")},
+                   **delegation_rules()}, f, indent=1)
     return path
 
 
@@ -810,6 +812,9 @@ def cmd_click(a):
     """A click on the bar: ON / OFF set the bridge (no-op if already so), private flips this
     session. tmux passes the clicked range and its own session name (ab-<name>)."""
     name = a.session[len(tmuxctl.PREFIX):] if a.session.startswith(tmuxctl.PREFIX) else a.session
+    if a.range == "limit" and sys.platform != "win32":
+        tmuxctl.toggle_limit(name)
+        return
     if a.range == "private":
         if tmuxctl.alive(name):
             set_privacy(name, not tmuxctl.is_private(name))

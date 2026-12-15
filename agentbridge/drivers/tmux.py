@@ -76,6 +76,25 @@ def set_folder(name, directory):
     tmux("set-option", "-t", pane(name), "@ab_folder", directory)
 
 
+LIMIT_COLOURS = {"ok": "fg=#8796a5", "warn": "fg=#f0b429", "high": "fg=#ff6b6b,bold"}
+
+
+def toggle_limit(name):
+    tmux("set-option", "-F", "-t", pane(name), "@ab_show_limit", "#{?@ab_show_limit,0,1}")
+
+
+def set_limit(name, text, level="ok"):
+    """The agent's weekly limit, beside it on the bar: amber from 75% used, red from 90%."""
+    style = LIMIT_COLOURS.get(level, LIMIT_COLOURS["ok"])
+    tmux("set-option", "-t", pane(name), "@ab_limit", f"#[{style}]{text.replace('#', '##')} #[{BAR}]")
+
+
+def set_conv_name(name, text):
+    """The conversation's name, shown in the middle of the bar. A # is doubled: tmux would read
+    #[...] in it as a style."""
+    tmux("set-option", "-t", pane(name), "@ab_conv", text.replace("#", "##"))
+
+
 def set_agent(name, agent_name):
     tmux("set-option", "-t", pane(name), "@ab_agent", agent_name)
 
@@ -248,7 +267,7 @@ def switch(range_name, label, style):
 
 
 def style_session(name, bridge_on, click_command=None):
-    """Bar:  [folder] ...... ▸ name ...... [ON][OFF][public|private]
+    """Bar:  [folder] agent ...... ▸ name ...... [ON][OFF][public|private]
     The left shows the folder the session runs in, as it is on disk (two sessions in one folder
     show the same); the middle tells them apart with the name the phone uses.
     The lit one of ON (green) / OFF (red) is the bridge state; the other is dim.
@@ -259,14 +278,18 @@ def style_session(name, bridge_on, click_command=None):
         tmux("set-option", "-t", pane(name), "mouse", "on")  # clicks need mouse mode
     private = is_private(name)
     where = os.path.basename(folder(name).rstrip("/")) or name
-    left = f"#[{NAME}] {where.replace('#', '##')} #[{BAR}] "  # ## : a literal # in tmux formats
+    # ## : a literal # in tmux formats. @ab_limit: the weekly limit, styled (set_limit)
+    left = (f"#[{NAME}] {where.replace('#', '##')} "
+            + switch("limit", agent(name), BAR)
+            + "#{?@ab_show_limit,#{?@ab_limit,#{@ab_limit},Weekly usage unavailable },}")
     right = (switch("on", "ON", GREEN if bridge_on else DIM)
              + switch("off", "OFF", DIM if bridge_on else RED)
              + switch("private", PRIVACY_LABEL[private], RED if private else GREEN))
-    middle = f"#[{NAME}] ▸ {name} #[{BAR}]"  # the name as Telegram shows it (▸ name)
+    # the conversation's name (Claude's session name) once it has one; until then the session's
+    middle = f"#[{NAME}] ▸ #{{?@ab_conv,#{{@ab_conv}},{name}}} #[{BAR}]"
     for option, value in (("status-style", BAR), ("status-left-length", "80"),
                           ("status-left", left), ("status-right-length", "40"), ("status-right", right),
-                          ("status-justify", "absolute-centre" if tmux_at_least(3, 2) else "centre"),
+                          ("status-justify", "centre"),
                           ("window-status-format", ""), ("window-status-current-format", middle)):
         tmux("set-option", "-t", pane(name), option, value)
     # Agents that don't take the mouse (codex, agy) get tmux's own selection when you drag. Make it look

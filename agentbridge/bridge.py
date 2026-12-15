@@ -646,6 +646,30 @@ async def deliver_queued(session):
         await send_prompt(session, row["body"], "Delivered queued message.")
 
 
+CONV_NAMES = {}  # session -> the conversation name last put on its bar
+
+
+async def show_conversation_name(session, conversation=None):
+    """Put the conversation's name (Claude's session name: /rename, else its own title) in the
+    middle of the bar. It exists after the first turn, so this runs at the start and after every
+    turn; until then the bar shows the session's name."""
+    conversation = conversation or kv_get(f"conv:{session}")
+    if not conversation:
+        return
+    from . import history
+    try:
+        agent, folder = tmuxctl.agent(session), tmuxctl.folder(session)
+        title = await asyncio.to_thread(history.title_of, agent, str(conversation), folder)
+    except Exception:
+        log.exception("reading the conversation name of %s failed", session)
+        return
+    title = " ".join(title.split())
+    title = title if len(title) <= 40 else title[:39].rstrip() + "…"
+    if title and CONV_NAMES.get(session) != title:
+        CONV_NAMES[session] = title
+        await asyncio.to_thread(tmuxctl.set_conv_name, session, title)
+
+
 @hook_app.get("/health")
 async def health(request: Request):
     """For `agb doctor`: which copy of AgentBridge is running, and which sessions the phone sees."""
@@ -669,6 +693,8 @@ async def hook(request: Request):
     DB.execute("insert into events(t, session, event, detail) values(?,?,?,?)",
                (now, session, event, payload.get("tool_name")))
 
+    if event in ("SessionStart", "Stop") and getattr(tmuxctl, "set_conv_name", None):
+        asyncio.create_task(show_conversation_name(session, payload.get("session_id")))
     if tmuxctl.is_private(session):
         # Private: the phone hears nothing and decides nothing. A permission prompt simply
         # stays at the terminal (no decision = Claude asks there, as if the bridge were off).
@@ -707,6 +733,7 @@ async def hook(request: Request):
     elif event == "SessionEnd":
         finish_working(session)
         DB.execute("delete from kv where k=?", (f"conv:{session}",))
+        CONV_NAMES.pop(session, None)
         if watching(session):
             note(f"[{session}] Session ended ({payload.get('reason', 'unknown')}).")
     return {}

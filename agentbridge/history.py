@@ -67,6 +67,24 @@ def _ro(path):
 
 # ---- Claude: ~/.claude/projects/<folder with every non-alphanumeric as ->/<session id>.jsonl ----
 
+def title_of(agent, conversation, folder=None):
+    """The name of one conversation (/rename beats the automatic title), or "" while it has none."""
+    if agent == "claude":
+        root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+        if not ID_RE.fullmatch(conversation or ""):
+            return ""
+        for path in glob.glob(os.path.join(root, "*", conversation + ".jsonl")):
+            entry = _claude_file(path, None)
+            if entry:
+                return entry["title"]
+        return ""
+    for where in ([folder] if folder else []) + [None]:
+        for entry in conversations(agent, where):
+            if entry["id"] == conversation:
+                return entry["title"]
+    return ""
+
+
 def claude(folder, limit):
     root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
     project = re.sub(r"[^A-Za-z0-9]", "-", folder) if folder else "*"
