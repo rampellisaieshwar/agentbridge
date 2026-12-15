@@ -98,6 +98,12 @@ for cmd in ("$env:AGENTBRIDGE_SESSION=''; agy -p x", r"Remove-Item Env:\AB_AGENT
     with unittest.mock.patch.object(policy.sys, "platform", "win32"):
         check(f"Windows phone turn cannot switch the hooks off: {cmd[:30]}", policy.check("PowerShell", {"command": cmd}, "C:\\proj"))
 
+print("--- agy: the tool hook remembers where the turn came from")
+policy.remember_turn(RUN, "agyturn", False)
+check("an agy turn typed at the terminal is remembered as local", not policy.turn_is_remote(RUN, "agyturn"))
+policy.remember_turn(RUN, "agyturn", True)
+check("an agy turn from the phone is remembered as remote", policy.turn_is_remote(RUN, "agyturn"))
+
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
 sys.exit(1 if bad else 0)

@@ -28,7 +28,9 @@ def norm(path):
 
 
 def conversations(agent, folder, limit=40):
-    folder = os.path.realpath(os.path.expanduser(folder))
+    """Newest first. folder=None: every folder (like Ctrl+A in Claude's /resume); each entry then
+    also has "folder", where it is resumed."""
+    folder = os.path.realpath(os.path.expanduser(folder)) if folder else None
     reader = {"claude": claude, "codex": codex, "agy": agy}.get(agent)
     if not reader:
         return []
@@ -67,7 +69,8 @@ def _ro(path):
 
 def claude(folder, limit):
     root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
-    files = glob.glob(os.path.join(root, re.sub(r"[^A-Za-z0-9]", "-", folder), "*.jsonl"))
+    project = re.sub(r"[^A-Za-z0-9]", "-", folder) if folder else "*"
+    files = glob.glob(os.path.join(root, project, "*.jsonl"))
     files.sort(key=os.path.getmtime, reverse=True)
     out = []
     for path in files[:limit * 2]:  # some are empty or belong to a look-alike folder name
@@ -101,7 +104,7 @@ def _claude_file(path, folder):
                 text = _claude_text(d.get("message")).strip()
                 if text and not text.startswith("<"):  # <command-name>, <local-command-...>: not typed text
                     first = text
-    if not first or (cwd and not _same(cwd, folder)):
+    if not first or (folder and cwd and not _same(cwd, folder)) or (not folder and not cwd):
         return None
     titles = {}  # the newest of each kind; a name given with /rename beats the automatic one
     size = os.path.getsize(path)
@@ -119,7 +122,7 @@ def _claude_file(path, folder):
                     titles["ai"] = d["aiTitle"]
     title = titles.get("custom") or titles.get("ai") or first
     return {"id": os.path.basename(path)[:-len(".jsonl")], "title": one_line(title),
-            "when": os.path.getmtime(path)}
+            "when": os.path.getmtime(path), "folder": cwd or folder}
 
 
 def claude_background(argv):
@@ -153,8 +156,8 @@ def codex(folder, limit):
             "select id, name, title, first_user_message, updated_at, cwd from threads"
             " where archived = 0 and thread_source = 'user' and source in ('cli', 'vscode')"
             " and first_user_message != '' order by updated_at desc limit ?", (limit * 20,)).fetchall()
-    return [{"id": r[0], "title": one_line(r[1] or r[2] or r[3]), "when": float(r[4] or 0)}
-            for r in rows if _same(r[5], folder)][:limit]
+    return [{"id": r[0], "title": one_line(r[1] or r[2] or r[3]), "when": float(r[4] or 0), "folder": r[5]}
+            for r in rows if r[5] and (not folder or _same(r[5], folder))][:limit]
 
 
 # ---- agy: conversation_summaries in ~/.gemini/antigravity-cli ----------------------------------
@@ -182,6 +185,8 @@ def agy(folder, limit):
             dirs = [uri_path(u) for u in json.loads(uris or "[]")]
         except ValueError:
             continue
-        if any(_same(d, folder) for d in dirs if d):
-            out.append({"id": cid, "title": one_line(title or preview), "when": _when(modified)})
+        dirs = [d for d in dirs if d]
+        here = [d for d in dirs if _same(d, folder)] if folder else dirs[:1]
+        if here:
+            out.append({"id": cid, "title": one_line(title or preview), "when": _when(modified), "folder": here[0]})
     return out[:limit]

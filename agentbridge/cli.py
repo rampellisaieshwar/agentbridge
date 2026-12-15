@@ -19,6 +19,9 @@
   agb service install    run the bridge in the background, at login, kept awake
   agb service uninstall
   agb service status
+  agb doctor             check the whole setup and say what to fix (safe to paste in a bug report)
+  agb update [--check]   update AgentBridge the way it was installed, then restart the bridge
+  agb autoupdate on|off  let the bridge update itself while every session is idle (default: off)
   agb logs               follow the bridge log
   agb token [--clear]   set the Telegram bot token (kept in the macOS Keychain /
                         Windows Credential Manager / on Linux a file only you can read)
@@ -391,6 +394,9 @@ def cmd_agent(agent_name, args):
     if agent_name == "agy" and not os.environ.get("AB_AGY_BIN") and not agy_plugin_installed():
         print("agentbridge: not bridged (run `agb agy-setup` once to bridge agy)", file=sys.stderr)
         _exec_plain(binary, args)
+    newer = known_update() if sys.stderr.isatty() else None
+    if newer:
+        print(f"agentbridge: {newer} is available, update with: agb update", file=sys.stderr)
     existing = open_elsewhere(agent_name, directory, args)
     if existing:
         tmuxctl.attach(existing)
@@ -983,6 +989,191 @@ def cmd_status(_):
     names = tmuxctl.names()
     print("Sessions:  " + (", ".join(f"{n} ({tmuxctl.state(n)}{', private' if tmuxctl.is_private(n) else ''})"
                                      for n in names) or "none"))
+    from . import __version__, update
+    newer = known_update()
+    print(f"Version:   {__version__}" + (f" ({newer} is available: agb update)" if newer else "")
+          + (", updates itself" if update.auto_enabled() else ""))
+
+
+def known_update():
+    """The newer version the bridge last saw on PyPI, or None (read from its database, no network)."""
+    from . import update
+    try:
+        row = db().execute("select v from kv where k='update_latest'").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row and update.newer(row[0]) else None
+
+
+def cmd_update(a):
+    """agb update [--check]: update this install the way it was installed, then restart the bridge."""
+    from . import __version__, update
+    latest = update.latest_version()
+    if not latest:
+        sys.exit("Could not reach PyPI to check for a newer version. Try again later.")
+    kind = update.method()
+    if not update.newer(latest):
+        print(f"AgentBridge {__version__} is the latest version.")
+        return
+    news = update.whats_new(latest)
+    print(f"AgentBridge {latest} is available (you have {__version__}).")
+    for line in news:
+        print(f"  • {line}")
+    print(f"{'More' if news else 'What' + chr(39) + 's new'}: {update.RELEASES.format(version=latest)}")
+    if a.check:
+        print(f"Update: agb update   (or: {update.how(kind)})")
+        return
+    if kind == "other":
+        sys.exit(f"This copy was installed with pip or from source. Update it with: {update.how(kind)}")
+    if sys.platform == "win32" and tmuxctl.names():
+        sys.exit("Close the open sessions first (agb list): Windows keeps their files locked during the update.")
+    ok, output = update.run(kind, agent_path(), log=lambda line: print("$ " + line, flush=True))
+    if not ok:
+        sys.exit(f"The update did not finish:\n{output}\nTry it by hand: {update.how(kind)}")
+    now = update.installed_version(launcher("agentbridge")) or "?"
+    print(f"Updated: AgentBridge {now}.")
+    if service_state()[0] == "running":
+        install_service()  # the bridge restarts on the new version
+        print("Bridge restarted on the new version.")
+
+
+def cmd_autoupdate(a):
+    """agb autoupdate [on|off]: let the bridge update itself (only while every session is idle)."""
+    from . import update
+    if not a.mode:
+        print(f"Automatic updates: {'on' if update.auto_enabled() else 'off'}. "
+              "Change: agb autoupdate on|off   (off: the phone is told about new versions; update with agb update)")
+        return
+    config.write_config({"AUTOUPDATE": "1" if a.mode == "on" else "0"})
+    print("Automatic updates on: when a new version comes out, the bridge updates itself while every session "
+          "is idle, restarts, and tells the phone." if a.mode == "on" else
+          "Automatic updates off: the phone is told about new versions; update with agb update.")
+
+
+def bridge_health(timeout=3):
+    """What the running bridge says about itself (GET /health on its hook port), or None."""
+    import httpx
+    try:
+        with open(os.path.join(RUN_DIR, "hook_token")) as f:
+            token = f.read().strip()
+        r = httpx.get(f"http://127.0.0.1:{os.environ.get('AB_HOOK_PORT', '8788')}/health",
+                      headers={"X-AB-Hook": token}, timeout=timeout)
+        if r.status_code == 404:  # a bridge from before 0.4.5: it answers, but has no /health
+            return {"old": True}
+        return r.json() if r.status_code == 200 else None
+    except (OSError, httpx.HTTPError, ValueError):
+        return None
+
+
+def cmd_doctor(_):
+    """agb doctor: check the whole setup and say what to fix. No tokens or chat ids are printed,
+    so the output can be pasted into a bug report."""
+    from . import __version__, update
+    fails = []
+
+    def line(level, label, detail=""):
+        if level == "FAIL":
+            fails.append(label)
+        print(f"{level:4}  {label}" + (f": {detail}" if detail else ""), flush=True)
+
+    kind = update.method()
+    system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, sys.platform.capitalize())
+    line("OK", "AgentBridge", f"{__version__} ({kind} install, Python {sys.version.split()[0]}, {system})")
+    latest = update.latest_version(timeout=5)
+    if latest and update.newer(latest):
+        line("WARN", "Update", f"{latest} is available: agb update")
+    elif not latest:
+        line("WARN", "Update", "could not reach PyPI to check")
+
+    # Telegram
+    if not env_value("TELEGRAM_BOT_TOKEN") and not env_value("AB_TRANSPORT"):
+        line("FAIL", "Bot token", "not set: agb setup")
+    else:
+        bot = telegram("getMe") if env_value("TELEGRAM_BOT_TOKEN") else {"username": "(other transport)"}
+        name = bot.get("username") if isinstance(bot, dict) else None
+        line("OK" if bot else "FAIL", "Telegram bot", (f"@{name}" if name else "reachable") if bot else
+             "not reachable (no internet, or the token was revoked: agb token)")
+        line("OK" if paired_chat() else "FAIL", "Paired", "yes" if paired_chat() else "no: agb pair")
+    line("OK" if os.path.exists(policy.pin_path(RUN_DIR)) else "WARN", "PIN",
+         "set" if os.path.exists(policy.pin_path(RUN_DIR)) else "not set: the phone cannot start sessions (agb pin)")
+
+    # the bridge
+    state, pid = service_state()
+    line("OK" if state == "running" else "FAIL", "Bridge service",
+         f"running (pid {pid})" if state == "running" else f"{state or 'not installed'}: agb on")
+    health = bridge_health()
+    if health is None:
+        line("FAIL" if state == "running" else "WARN", "Bridge answers",
+             "no answer on its local port" + (": agb off, then agb on" if state == "running" else ""))
+    elif health.get("old"):
+        line("WARN", "Bridge version", "the running bridge is an older version than this one: agb off, then agb on")
+        health = None  # it cannot say which sessions the phone sees
+    else:
+        here = os.path.realpath(sys.prefix)
+        same = os.path.normcase(health.get("prefix", "")) == os.path.normcase(here)
+        if health.get("version") != __version__:
+            line("WARN", "Bridge version", f"the bridge runs {health.get('version')} but {__version__} is installed:"
+                 " agb off, then agb on")
+        elif not same:
+            line("WARN", "Bridge copy", f"the bridge runs from {health.get('prefix')}, this command from {here}:"
+                 " run agb on with the copy you want")
+        else:
+            line("OK", "Bridge", f"{health.get('version')}, same copy as this command, {health.get('transport')}")
+
+    # agents and hooks
+    hook = launcher("agentbridge-hook")
+    line("OK" if os.path.exists(hook) or shutil.which(hook) else "FAIL", "Hook program",
+         hook if os.path.exists(hook) or shutil.which(hook) else f"{hook} is missing: reinstall AgentBridge")
+    path = agent_path()
+    for agent_name in ("claude", "codex", "agy"):
+        found = shutil.which(agent_name, path=path)
+        if not found:
+            line("--", agent_name, "not installed")
+            continue
+        detail = found
+        if agent_name == "agy":
+            try:
+                plugged = agy_plugin_installed(found)
+            except (OSError, subprocess.SubprocessError):
+                plugged = None
+            if plugged is False:
+                line("WARN", "agy", f"{found}, but its AgentBridge plugin is not installed: agb agy-setup")
+                continue
+        line("OK", agent_name, detail)
+
+    # the bar and the sessions
+    if sys.platform != "win32" and shutil.which("tmux"):
+        version = subprocess.run(["tmux", "-V"], capture_output=True, text=True).stdout.strip()
+        from .drivers import tmux as tmux_driver
+        line("OK" if tmux_driver.tmux_at_least(3, 0) else "WARN", "tmux", version or "?")
+        keys = subprocess.run(["tmux", "list-keys", "-T", "root", "MouseDown1Status"],
+                              capture_output=True, text=True).stdout
+        mine = launcher("agentbridge")
+        if keys and " click " in keys and mine not in keys:
+            used = re.search(r"'([^']*)' click", keys)
+            line("WARN", "Bar clicks", f"go to {used[1] if used else 'another copy'}, not {mine}: "
+                 "start a session with this copy (agb claude) to fix")
+    elif sys.platform == "win32":
+        from .drivers import winhost
+        host = winhost._binary()
+        line("OK" if os.path.exists(host) else "FAIL", "abhost", host if os.path.exists(host)
+             else f"{host} is missing: reinstall AgentBridge")
+    names = tmuxctl.names()
+    if not names:
+        line("OK", "Sessions", "none open")
+    seen = (health or {}).get("sessions") or {}
+    for name in names:
+        private = tmuxctl.is_private(name)
+        about = f"{tmuxctl.agent(name)}, {tmuxctl.state(name)}, {'private' if private else 'public'}"
+        if health is not None and name in seen and seen[name] == private:
+            line("FAIL", f"Session {name}", about + (": the bridge still shows it on the phone" if private
+                                                     else ": the bridge hides it from the phone"))
+        else:
+            line("OK", f"Session {name}", about)
+    print("\n" + ("All good." if not fails else f"{len(fails)} problem(s) above.")
+          + " This output has no tokens or chat ids: paste it into a bug report as it is.")
+    if fails:
+        sys.exit(1)
 
 
 def cmd_logs(_):
@@ -1028,6 +1219,8 @@ def main():
         argv, extra = argv[:i], argv[i + 1:]
     p = argparse.ArgumentParser(prog="agentbridge", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    from . import __version__
+    p.add_argument("--version", action="version", version=f"agentbridge {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
     new = sub.add_parser("new")
     new.add_argument("name")
@@ -1066,6 +1259,13 @@ def main():
     tok = sub.add_parser("token")  # set (or --clear) the Telegram bot token
     tok.add_argument("--clear", action="store_true")
     tok.set_defaults(fn=cmd_token)
+    sub.add_parser("doctor").set_defaults(fn=cmd_doctor)  # check the whole setup, say what to fix
+    upd = sub.add_parser("update")  # update AgentBridge the way it was installed, restart the bridge
+    upd.add_argument("--check", action="store_true", help="only say whether there is a newer version")
+    upd.set_defaults(fn=cmd_update)
+    au = sub.add_parser("autoupdate")  # let the bridge update itself while every session is idle
+    au.add_argument("mode", nargs="?", choices=["on", "off"])
+    au.set_defaults(fn=cmd_autoupdate)
     awake = sub.add_parser("awake")  # when the bridge keeps the Mac awake
     awake.add_argument("mode", nargs="?", choices=sorted(AWAKE_MODES))
     awake.add_argument("--polkit", action="store_true", help="Linux: let the bridge block sleep (installs a polkit rule with sudo)")

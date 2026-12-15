@@ -1,5 +1,8 @@
 //! The bottom bar of `attach`, the same as the tmux status bar on the Mac:
-//! `[ab-name] agent ........ [ON][OFF][private]`.
+//! `[folder] .... ▸ name .... [ON][OFF][public|private]`: the folder the session runs in on the
+//! left (sessions in one folder show the same), the name the phone uses in the middle.
+//! The last switch says "public" (green) while the phone can see the session and "private"
+//! (red) once it is hidden. The middle shows the name as the phone shows it.
 //!
 //! The session's output is drawn through a local screen one row shorter than the terminal,
 //! so nothing the agent does (clear screen, scroll) can reach the bar.
@@ -9,7 +12,8 @@ use vt100::{Callbacks, Parser, Screen};
 
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct Status {
-    pub agent: String,
+    /// the folder the session runs in (empty: not known, the session name is shown)
+    pub folder: String,
     pub on: bool,
     pub private: bool,
 }
@@ -49,13 +53,14 @@ pub struct Bar {
     shown: Option<Screen>,
     cols: u16,
     rows: u16,
+    /// A selection being dragged (agents that don't select text themselves): anchor, then point.
+    selection: Option<((u16, u16), (u16, u16))>,
 }
 
 const BAR: &str = "48;2;27;37;48;38;2;135;150;165";
 const NAME: &str = "48;2;43;57;71;38;2;231;237;243";
 const GREEN: &str = "48;2;108;191;132;38;2;11;26;16;1";
 const RED: &str = "48;2;217;83;79;38;2;255;255;255;1";
-const PRIVATE: &str = "48;2;63;122;85;38;2;255;255;255";
 
 impl Bar {
     /// `cols` x `rows` is the whole terminal; the session gets `session_rows()` of it.
@@ -67,6 +72,7 @@ impl Bar {
             shown: None,
             cols,
             rows,
+            selection: None,
         }
     }
 
@@ -95,8 +101,13 @@ impl Bar {
             None => frame.extend(screen.contents_formatted()),
         }
         self.shown = Some(screen.clone());
+        let highlight = self.highlight();
+        let marked = !highlight.is_empty();
+        frame.extend(highlight);
         if let Some(row) = self.row() {
             frame.extend(self.line(row));
+        }
+        if marked || self.row().is_some() {
             // back to where the session left the cursor and colours: the next diff counts on it
             frame.extend(self.parser.screen().cursor_state_formatted());
             frame.extend(self.parser.screen().attributes_formatted());
@@ -105,6 +116,77 @@ impl Bar {
         frame.extend_from_slice(b"\x1b[?2026l");
         out.write_all(&frame)?;
         out.flush()
+    }
+
+    /// Start a selection at a cell of the session (a left press).
+    pub fn select_start(&mut self, row: u16, col: u16) {
+        self.selection = Some(((row, col), (row, col)));
+    }
+
+    /// Move the selection's end (a drag); over the bar it stays on the session's last row.
+    pub fn select_to(&mut self, row: u16, col: u16) -> bool {
+        let last = session_rows(self.rows).saturating_sub(1);
+        match &mut self.selection {
+            Some((_, point)) => {
+                *point = (row.min(last), col.min(self.cols.saturating_sub(1)));
+                self.shown = None; // repaint, so the old highlight goes
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn selecting(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    /// End the selection (the button was let go): its text, unless it was just a click.
+    pub fn select_end(&mut self) -> Option<String> {
+        let text = self.selected_text();
+        self.selection = None;
+        self.shown = None;
+        text
+    }
+
+    /// Selection as (first cell, last cell), in reading order; None for a plain click.
+    fn selected(&self) -> Option<((u16, u16), (u16, u16))> {
+        let (a, b) = self.selection?;
+        (a != b).then(|| if a <= b { (a, b) } else { (b, a) })
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.selected()?;
+        let text = self.parser.screen().contents_between(r0, c0, r1, c1 + 1);
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        Some(lines.join("\n").trim_end_matches('\n').to_owned())
+    }
+
+    /// The selection drawn over the screen, in reverse video, like a terminal's own.
+    fn highlight(&self) -> Vec<u8> {
+        let Some(((r0, c0), (r1, c1))) = self.selected() else {
+            return Vec::new();
+        };
+        let screen = self.parser.screen();
+        let mut out = Vec::new();
+        for row in r0..=r1 {
+            let from = if row == r0 { c0 } else { 0 };
+            let to = if row == r1 { c1 + 1 } else { self.cols };
+            let text = screen.contents_between(row, from, row, to);
+            let pad = usize::from(
+                to.saturating_sub(from)
+                    .saturating_sub(u16::try_from(text.chars().count()).unwrap_or(u16::MAX)),
+            );
+            out.extend(
+                format!(
+                    "\x1b[{};{}H\x1b[0;7m{text}{}",
+                    row + 1,
+                    from + 1,
+                    " ".repeat(pad)
+                )
+                .bytes(),
+            );
+        }
+        out
     }
 
     /// The session's screen as plain text, without the empty lines around it.
@@ -119,25 +201,26 @@ impl Bar {
         let switches = [
             ("on", " ON ", if s.on { GREEN } else { BAR }),
             ("off", " OFF ", if s.on { BAR } else { RED }),
+            // the same width either way, so the switch does not move when clicked
             (
                 "private",
-                " private ",
-                if s.private { PRIVATE } else { RED },
+                if s.private { " private " } else { "  public " },
+                if s.private { RED } else { GREEN },
             ),
         ];
         let right: u16 = switches.iter().map(|(_, label, _)| width(label) + 1).sum();
         let mut parts = Vec::new();
-        let mut room = self.cols.saturating_sub(right);
-        let mut x = 0;
-        for (text, style) in [
-            (format!(" {} ", self.name), NAME),
-            (format!(" {} ", s.agent), BAR),
-        ] {
-            let text: String = text.chars().take(usize::from(room)).collect();
-            room -= width(&text);
-            let next = x + width(&text);
-            parts.push((x, text, style, None));
-            x = next;
+        let short = self.name.strip_prefix("ab-").unwrap_or(&self.name);
+        let folder = folder_name(&s.folder).unwrap_or(short);
+        let room = usize::from(self.cols.saturating_sub(right));
+        let left: String = format!(" {folder} ").chars().take(room).collect();
+        let x = width(&left);
+        parts.push((0, left, NAME, None));
+        // the name in the middle, as the phone shows it (▸ name), when there is room for it
+        let middle = format!(" ▸ {short} ");
+        let start = self.cols.saturating_sub(width(&middle)) / 2;
+        if start > x && start + width(&middle) < self.cols.saturating_sub(right) {
+            parts.push((start, middle, NAME, None));
         }
         let mut x = self.cols.saturating_sub(right);
         for (action, label, style) in switches {
@@ -189,6 +272,14 @@ pub fn session_rows(rows: u16) -> u16 {
     }
 }
 
+/// The last part of a folder path, Windows or not (`C:\\work\\WINIT\\` -> `WINIT`).
+fn folder_name(path: &str) -> Option<&str> {
+    path.trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|name| !name.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +298,7 @@ mod tests {
     fn the_bar_survives_whatever_the_session_does() {
         let mut bar = Bar::new("ab-demo", 60, 6);
         bar.status = Status {
-            agent: "claude".into(),
+            folder: r"C:\Users\me\Work\WINIT\".into(),
             on: true,
             private: false,
         };
@@ -222,8 +313,14 @@ mod tests {
         ] {
             bar.process(chunk);
             drawn(&mut bar, &mut terminal);
-            assert!(row(&terminal, 5).contains("ab-demo  claude"));
-            assert!(row(&terminal, 5).ends_with(" ON   OFF   private "));
+            assert!(
+                row(&terminal, 5).starts_with(" WINIT "),
+                "{}",
+                row(&terminal, 5)
+            );
+            assert!(!row(&terminal, 5).contains("ab-demo"));
+            assert!(row(&terminal, 5).ends_with(" ON   OFF    public "));
+            assert!(row(&terminal, 5).contains(" ▸ demo "));
         }
         // above the bar the terminal shows exactly the session's screen
         for y in 0..5 {
@@ -244,9 +341,58 @@ mod tests {
     }
 
     #[test]
+    fn the_left_shows_the_folder_as_it_is_on_disk() {
+        assert_eq!(folder_name(r"C:\Users\me\WINIT"), Some("WINIT"));
+        assert_eq!(folder_name(r"C:\Users\me\WINIT\"), Some("WINIT"));
+        assert_eq!(folder_name("/home/me/My Project/"), Some("My Project"));
+        assert_eq!(folder_name(""), None);
+        // two sessions in one folder: the same on the left, told apart in the middle
+        let mut a = Bar::new("ab-winit", 60, 6);
+        let mut b = Bar::new("ab-winit-2", 60, 6);
+        for bar in [&mut a, &mut b] {
+            bar.status.folder = r"D:\WINIT".into();
+        }
+        let left = |bar: &Bar| bar.parts()[0].1.clone();
+        assert_eq!(left(&a), " WINIT ");
+        assert_eq!(left(&a), left(&b));
+        assert!(b.parts().iter().any(|part| part.1 == " ▸ winit-2 "));
+        // folder not known (older session): its name, without ab-
+        assert_eq!(left(&Bar::new("ab-old", 60, 6)), " old ");
+    }
+
+    #[test]
+    fn dragging_selects_and_letting_go_gives_the_text() {
+        let mut bar = Bar::new("ab-demo", 40, 6); // the session has rows 0-4, the bar is row 5
+        bar.process(b"first line here\r\nsecond line\r\nthird");
+        // a click is not a selection
+        bar.select_start(0, 2);
+        assert_eq!(bar.select_end(), None);
+        // across lines, in reading order whichever way it was dragged; trailing blanks dropped
+        bar.select_start(1, 4);
+        bar.select_to(0, 6);
+        let mut terminal = Parser::new(6, 40, 0);
+        drawn(&mut bar, &mut terminal);
+        let cell = terminal.screen().cell(0, 6).unwrap();
+        assert!(cell.inverse(), "the selection is shown reversed");
+        assert!(!terminal.screen().cell(0, 5).unwrap().inverse());
+        assert_eq!(bar.select_end().as_deref(), Some("line here\nsecon"));
+        drawn(&mut bar, &mut terminal);
+        assert!(
+            !terminal.screen().cell(0, 6).unwrap().inverse(),
+            "letting go clears it"
+        );
+        // dragged over the bar: it stops at the session's last row
+        bar.select_start(2, 0);
+        bar.select_to(5, 3);
+        assert_eq!(bar.selection, Some(((2, 0), (4, 3))));
+        assert!(bar.selecting());
+        assert_eq!(bar.select_end().as_deref(), Some("third"));
+    }
+
+    #[test]
     fn a_click_shows_its_result_at_once() {
         let s = Status {
-            agent: "codex".into(),
+            folder: "/w/demo".into(),
             on: true,
             private: false,
         };
@@ -267,6 +413,39 @@ mod tests {
         assert_eq!(bar.hit(50), Some("private"));
         assert_eq!(bar.hit(0), None);
         assert_eq!(Bar::new("ab-demo", 60, 3).row(), None);
+    }
+
+    #[test]
+    fn public_is_green_private_is_red_and_the_switch_stays_put() {
+        let mut bar = Bar::new("ab-demo", 60, 6);
+        let switch = |bar: &Bar| {
+            bar.parts()
+                .into_iter()
+                .find(|part| part.3 == Some("private"))
+                .unwrap()
+        };
+        let public = switch(&bar);
+        assert_eq!((public.1.trim(), public.2), ("public", GREEN));
+        bar.status.private = true;
+        let private = switch(&bar);
+        assert_eq!((private.1.trim(), private.2), ("private", RED));
+        assert_eq!(public.0, private.0);
+        assert_eq!(public.1.chars().count(), private.1.chars().count());
+    }
+
+    #[test]
+    fn the_name_sits_in_the_middle_only_when_it_fits() {
+        let middle = |bar: &Bar| {
+            bar.parts()
+                .into_iter()
+                .find(|part| part.1.contains('▸'))
+                .map(|part| (part.0, part.1))
+        };
+        assert_eq!(
+            middle(&Bar::new("ab-demo", 60, 6)),
+            Some((26, " ▸ demo ".into()))
+        );
+        assert_eq!(middle(&Bar::new("ab-demo", 30, 6)), None); // no room: left out
     }
 
     #[test]

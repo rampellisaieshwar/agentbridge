@@ -215,6 +215,14 @@ def note_prompt(run_dir, session):
     return remote
 
 
+def remember_turn(run_dir, session, remote):
+    """agy's tool hook: record where the current turn came from (claude/codex: note_prompt)."""
+    path = os.path.join(run_dir, "turns", _safe(session))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "w") as f:
+        f.write("remote" if remote else "local")
+
+
 def turn_is_remote(run_dir, session, last_user_input=None):
     """Tool hook: apply the block list? Yes unless this turn is known to come from the Mac.
     agy has no prompt hook, but every tool call carries the prompt that started the turn."""

@@ -26,7 +26,7 @@ import time
 import httpx
 from .httpserver import App, HTTPException, JSONResponse, PlainTextResponse, Request, serve as http_serve
 
-from . import config, policy
+from . import __version__, config, policy, update
 from .drivers import terminal as tmuxctl
 
 MACHINE = config.MACHINE  # what phone messages call this computer
@@ -488,6 +488,22 @@ async def wait_for_answers(request, session, tool_input):
     return {"decision": None}
 
 
+def at_terminal(session, payload=None):
+    """Someone is working at the computer: a terminal shows the session and this turn was typed
+    there. Approvals and questions then stay at the terminal, as without AgentBridge. A turn sent
+    from the phone, or a session no terminal shows (left for the phone), still asks the phone."""
+    attached = getattr(tmuxctl, "attached", None)
+    if not attached:
+        return False
+    try:
+        if not attached(session):
+            return False
+        last = (payload or {}).get("last_user_input") if tmuxctl.agent(session) == "agy" else None
+        return not policy.turn_is_remote(RUN_DIR, session, last)
+    except Exception:  # not sure: ask the phone too, as before
+        return False
+
+
 async def wait_for_approval(request, session, payload):
     tool = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
@@ -538,6 +554,8 @@ async def agy_check(name):
             waiter[0].set_result(None)
     if command is None:
         return
+    if await asyncio.to_thread(at_terminal, name):
+        return  # typed at the terminal and someone is there: agy asks there only
     done = AGY_ANSWERED.get(name)
     if done and done[0] == command and time.time() - done[1] < 6:
         return
@@ -628,6 +646,16 @@ async def deliver_queued(session):
         await send_prompt(session, row["body"], "Delivered queued message.")
 
 
+@hook_app.get("/health")
+async def health(request: Request):
+    """For `agb doctor`: which copy of AgentBridge is running, and which sessions the phone sees."""
+    if not hmac.compare_digest(request.headers.get("x-ab-hook", ""), HOOK_TOKEN):
+        raise HTTPException(403)
+    shared = set(await asyncio.to_thread(tmuxctl.shared_names))
+    return {"version": __version__, "pid": os.getpid(), "prefix": os.path.realpath(sys.prefix),
+            "transport": TRANSPORT, "sessions": {name: name in shared for name in await asyncio.to_thread(tmuxctl.names)}}
+
+
 @hook_app.post("/hook")
 async def hook(request: Request):
     if not hmac.compare_digest(request.headers.get("x-ab-hook", ""), HOOK_TOKEN):
@@ -645,9 +673,14 @@ async def hook(request: Request):
         # Private: the phone hears nothing and decides nothing. A permission prompt simply
         # stays at the terminal (no decision = Claude asks there, as if the bridge were off).
         return {}
+    if event == "TerminalClosed":  # from the terminal itself (agb), not from the agent
+        asyncio.create_task(terminal_closed(session, payload, kv_get(f"conv:{session}")))
+        return {}
     if event in ("SessionStart", "UserPromptSubmit") and payload.get("session_id"):
         note_conversation(session, str(payload["session_id"]), event)
     if event == "PermissionRequest":
+        if await asyncio.to_thread(at_terminal, session, payload):
+            return {}  # no decision: the agent asks at the terminal, where the person is
         return await wait_for_approval(request, session, payload)
     if event == "PostToolUse":
         settle_at_terminal(session, payload)
@@ -850,6 +883,10 @@ async def take_pin(client, message, text):
         log.warning("wrong unlock PIN (%s)", fails)
         return True
     kv_set("pin_fails", "0")
+    if wait.get("update"):
+        log.warning("update from the phone approved by PIN")
+        asyncio.create_task(do_update(wait["update"]))
+        return True
     if wait.get("start"):
         log.warning("session start from the phone approved by PIN")
         asyncio.create_task(start_session(*wait["start"]))
@@ -1007,6 +1044,51 @@ async def _end_now(token):
     say(await end_tap(token, "e"))
 
 
+CLOSED = {}  # token -> a session its terminal's closing ended: what ↩ Resume starts again
+CLOSE_WAIT = float(os.environ.get("AB_CLOSE_WAIT", "8"))  # seconds for the session to end after
+CLOSED_TTL = 24 * 3600
+
+
+async def terminal_closed(session, payload, conversation):
+    """A terminal showing `session` was closed. When that ended the session (no other terminal
+    showed it), say so with ↩ Resume, so a session never just vanishes from the phone."""
+    deadline = time.time() + CLOSE_WAIT
+    while session in await asyncio.to_thread(tmuxctl.names):
+        if time.time() > deadline:
+            return  # still running: another terminal shows it
+        await asyncio.sleep(0.25)
+    finish_working(session)
+    agent, folder = payload.get("agent") or "", payload.get("folder") or ""
+    log.info("session %s ended: its terminal was closed", session)
+    text = f"[{session}] Ended: its terminal at the {MACHINE} was closed."
+    if agent not in AGENT_NAMES or not folder:
+        return note(text)
+    for old in [k for k, v in CLOSED.items() if time.time() - v["t"] > CLOSED_TTL]:
+        CLOSED.pop(old, None)
+    token = secrets.token_hex(2)
+    CLOSED[token] = {"agent": agent, "folder": folder, "conversation": conversation, "t": time.time()}
+    say(text + " The conversation is kept.",
+        buttons=[[{"text": f"↩ Resume in {os.path.basename(folder.rstrip('/')) or folder}",
+                   "callback_data": f"rs:{token}"}]])
+
+
+def closed_tap(token):
+    entry = CLOSED.pop(token, None)
+    if not entry:
+        return "This button expired. Use /resume or /new."
+    conversation = entry["conversation"]
+    title = ""
+    if conversation:
+        from . import history
+        try:
+            title = next((c["title"] for c in history.conversations(entry["agent"], entry["folder"])
+                          if c["id"] == conversation), "")
+        except Exception:  # an unreadable history must not stop the resume
+            title = ""
+    ask_pin_to_start(entry["agent"], entry["folder"], conversation or True, title or "the conversation")
+    return "Send your PIN"
+
+
 async def end_tap(token, choice):
     entry = ENDING.pop(token, None)
     if not entry or time.time() - entry["t"] > END_TTL:
@@ -1152,25 +1234,41 @@ def live_here(agent, folder):
             if tmuxctl.agent(n) == agent and where(n) and history_norm(where(n)) == history_norm(folder)]
 
 
-def open_history(pid, agent):
+def open_history(pid, agent, everywhere=False):
+    """everywhere: past conversations from every folder (Ctrl+A in Claude's /resume)."""
     from . import history
     p = PICKERS[pid]
     from . import cli
-    convs = history.conversations(agent, p["path"])
+    convs = history.conversations(agent, None if everywhere else p["path"])
     binary = cli.agent_binary(agent) if agent == "claude" and convs else None
     background = history.claude_background(cli.windows_agent_command([binary, "agents", "--json"])) if binary else {}
     for c in convs:
         if c["id"] in background:
             c["bg"] = background[c["id"]]
-    p.update(history=convs, hagent=agent, hpage=0, live=live_here(agent, os.path.realpath(p["path"])))
+    p.setdefault("from_folder", not everywhere)
+    p.update(history=convs, hagent=agent, hpage=0, hall=everywhere,
+             live=[] if everywhere else live_here(agent, os.path.realpath(p["path"])))
+
+
+def folder_label(path):
+    """The last part of a folder (Mac, Linux or Windows path)."""
+    return re.split(r"[\\/]", path.rstrip("\\/"))[-1] or path
 
 
 def history_view(pid):
     p = PICKERS[pid]
     agent, convs, label = p["hagent"], p["history"], AGENT_NAMES[p["hagent"]].split()[0]
+    everywhere = p.get("hall")
     rows = [[{"text": f"🟢 Switch to {name} (open now)", "callback_data": f"f:{pid}:s{i}"}]
             for i, name in enumerate(p["live"])]
+    scope = ([{"text": "📂 This folder only", "callback_data": f"f:{pid}:here"}] if everywhere and p.get("from_folder")
+             else [] if everywhere else [{"text": "🌐 All folders", "callback_data": f"f:{pid}:all"}])
+    if everywhere and not convs:
+        return (f"No past {label} conversations found on this {MACHINE}.",
+                [scope] if scope else [])
     if not convs:
+        if scope:
+            rows.append(scope)
         rows.append([{"text": f"↩ Try {label}'s last one anyway", "callback_data": f"f:{pid}:hl"}])
         rows.append([{"text": f"🆕 New {label} conversation", "callback_data": f"f:{pid}:a:{agent}"}])
         rows.append([{"text": "◀ Back", "callback_data": f"f:{pid}:back"}])
@@ -1182,7 +1280,8 @@ def history_view(pid):
     lines = []
     for i, c in enumerate(convs[first:first + HPAGE], first):
         moon = "🌙 " if c.get("bg") else ""
-        lines.append(f"{i + 1}. {moon}{ago(c['when'])} · {history_one(c['title'], 90)}")
+        where = f"📂 {folder_label(c['folder'])} · " if everywhere else ""
+        lines.append(f"{i + 1}. {moon}{where}{ago(c['when'])} · {history_one(c['title'], 90)}")
         rows.append([{"text": f"{i + 1}. {moon}{history_one(c['title'], 34)}", "callback_data": f"f:{pid}:h{i}"}])
     nav = []
     if p["hpage"] > 0:
@@ -1191,13 +1290,19 @@ def history_view(pid):
         nav.append({"text": "Older ▶", "callback_data": f"f:{pid}:p{p['hpage'] + 1}"})
     if nav:
         rows.append(nav)
-    rows.append([{"text": "◀ Back", "callback_data": f"f:{pid}:back"}])
+    if scope:
+        rows.append(scope)
+    if not everywhere or p.get("from_folder"):
+        rows.append([{"text": "◀ Back", "callback_data": f"f:{pid}:back"}])
     if any(c.get("bg") for c in convs):
         lines.append("\n🌙 = running in Claude's own background (claude agents). If it is idle it is "
                      "stopped there and resumed here; if it is still working it is attached as it is "
                      "(then its approvals show on the screen, /log, not as phone buttons).")
     live = ("\n🟢 Already open: " + ", ".join(p["live"]) + ". Switch to it rather than opening a "
             "conversation twice." if p["live"] else "")
+    if everywhere:
+        return (f"🌐 {label} conversations in every folder ({len(convs)}), newest first. "
+                f"Tap one to continue it in its own folder:\n\n" + "\n".join(lines), rows)
     return (f"📂 {p['path']}\n↩ {label} conversations here ({len(convs)}), newest first. "
             f"Tap one to continue it:\n\n" + "\n".join(lines) + live, rows)
 
@@ -1259,6 +1364,8 @@ def history_tap(pid, op):
     agent = p["hagent"]
     if op == "back":
         p.update(history=None, choosing=True, agent=None, resume=False)
+    elif op in ("all", "here") and (op == "all" or p.get("from_folder")):
+        open_history(pid, agent, everywhere=op == "all")
     elif op == "hl":
         return "", (agent, p["path"], True)
     elif op[:2] == "a:" and op[2:] == agent:
@@ -1266,9 +1373,12 @@ def history_tap(pid, op):
     elif re.fullmatch(r"h\d+", op) and int(op[1:]) < len(p["history"]):
         c = p["history"][int(op[1:])]
         bg = c.get("bg")
+        folder = c.get("folder") if p.get("hall") else p["path"]
+        if not folder or not os.path.isdir(folder):
+            return f"Its folder is gone: {folder}", None
         # idle in the background: stop it there and resume it here, bridged (phone approvals work).
         # Still working: never stopped; the session opens it with `claude attach` (see cli.hold_on_error).
-        return "", (agent, p["path"], c["id"], c["title"], bool(bg) and history_idle(bg))
+        return "", (agent, folder, c["id"], c["title"], bool(bg) and history_idle(bg))
     elif re.fullmatch(r"s\d+", op) and int(op[1:]) < len(p["live"]):
         name = p["live"][int(op[1:])]
         if name not in tmuxctl.shared_names():
@@ -1414,6 +1524,7 @@ HELP = """/list  sessions
 /new  start a session: tap through folders (or ➕ New folder), then pick the agent
 /new <folder> [claude|codex|agy]  start one directly (folder from your home, ~ works)
 /new <folder> <agent> resume  pick one of that agent's past conversations there (or tap ↩ in /new)
+/resume [codex|agy]  past conversations from every folder (like Ctrl+A in Claude's /resume)
 /use <name>  pick the active session
 /end [name]  close a session (the agent quits; asks first). /exit works too
 /watch <name>|all  get that session's replies here
@@ -1770,6 +1881,16 @@ async def handle_text(text, target=None):
                      "callback_data": ("x:" if watching(n) else "w:") + n}] for n in live]
         return say("\n".join(lines) or f"No sessions. Start one at the {MACHINE} with: agb new <name> <dir>",
                    buttons=buttons or None)
+    if command == "/resume":
+        if TRANSPORT != "telegram":
+            return say("/resume works on Telegram only.")
+        agent = rest.lower() or "claude"
+        if agent not in AGENT_NAMES:
+            return say("Use /resume, /resume codex or /resume agy.")
+        pid = new_picker(os.path.expanduser("~"), agent)
+        open_history(pid, agent, everywhere=True)
+        text, rows = picker_view(pid)
+        return say(text, buttons=rows)
     if command == "/new":
         if TRANSPORT != "telegram":
             return say("/new works on Telegram only.")
@@ -1864,11 +1985,163 @@ def note_status(status):
         log.warning("delivery failed: code %s, %s", error.get("code"), error.get("title"))
 
 
+# ---- updates ---------------------------------------------------------------------------
+# Once a day the bridge asks PyPI for the newest version and tells the phone once per version,
+# with Update now (PIN). With `agb autoupdate on` it updates by itself once nothing is going on.
+# After an update the bridge exits; the service manager (launchd, systemd, Task Scheduler)
+# starts it again on the new code.
+
+UPDATE_FIRST = float(os.environ.get("AB_UPDATE_FIRST", "120"))     # after start
+UPDATE_EVERY = float(os.environ.get("AB_UPDATE_EVERY", "86400"))   # then once a day
+UPDATE_EXIT = 75  # non-zero, so restart-on-failure service managers start the bridge again
+UPDATING = {}
+
+
+def update_notice(latest, news=()):
+    kind = update.method()
+    points = "".join(f"• {line}\n" for line in news)
+    text = (f"⬆️ AgentBridge {latest} is available (you have {__version__}).\n"
+            + (f"\nWhat's new:\n{points}More: " if points else "What's new: ")
+            + f"{update.RELEASES.format(version=latest)}\n\n")
+    if kind == "other":
+        return say(text + f"Update with: {update.how(kind)}")
+    if update.auto_enabled():
+        return say(text + "Automatic updates are on: it updates itself once every session is idle.")
+    say(text + f"Tap Update now (asks your PIN), or at the {MACHINE}: agb update",
+        buttons=[[{"text": f"⬆️ Update now to {latest}", "callback_data": f"upd:{latest}"}]])
+
+
+def update_blocker():
+    """Why an update can't run right now, or None."""
+    if UPDATING.get("v"):
+        return "An update is already running."
+    if sys.platform == "win32" and tmuxctl.names():
+        return "Close the open sessions first: Windows keeps their files locked during the update."
+    return None
+
+
+def update_tap(version):
+    if not update.newer(version):
+        return f"Already on {__version__}."
+    if update.method() == "other":
+        return f"Update at the {MACHINE}: {update.how('other')}"
+    problem = update_blocker()
+    if problem:
+        return problem
+    blocked = pin_blocked()
+    if blocked:
+        return blocked
+    PIN_WAIT.clear()
+    PIN_WAIT.update(update=version, t=time.time())
+    say(f"🔑 Send your PIN to update AgentBridge to {version}. The bridge restarts afterwards (open sessions "
+        "keep running). The message is deleted right away. (Waiting 2 min.)")
+    return "Send your PIN"
+
+
+def busy_somewhere():
+    """Something a bridge restart would cut off. Sessions keep running through a restart (they live
+    in tmux / abhost); what is lost is what the bridge holds: a phone turn it is waiting on (its
+    working line), an approval or question waiting for the phone, a message held for a busy agent."""
+    if WORKING or QUIZZES or HELD or PIN_WAIT:
+        return True
+    return bool(DB.execute("select 1 from approvals where status='pending'").fetchone())
+
+
+async def outbox_empty(secs=20):
+    for _ in range(int(secs * 2)):
+        if not DB.execute("select 1 from outbox where status='queued'").fetchone():
+            return
+        await asyncio.sleep(0.5)
+
+
+async def do_update(version, auto=False):
+    problem = update_blocker()
+    if problem:
+        return say(f"Not updated: {problem}")
+    UPDATING["v"] = version
+    from . import cli
+    try:
+        note(f"⬆️ Updating AgentBridge to {version}{' (automatic updates are on)' if auto else ''}…")
+        ok, output = await asyncio.to_thread(update.run, None, cli.agent_path(), log.warning)
+        if not ok:
+            log.warning("update to %s failed: %s", version, output)
+            return say(f"❌ The update to {version} did not finish:\n{tail(output, 600)}\n\n"
+                       f"Try at the {MACHINE}: {update.how()}")
+        now = await asyncio.to_thread(update.installed_version, cli.launcher("agentbridge"))
+        if now != version:
+            return say(f"⚠️ The update ran, but the installed version says {now or 'nothing'}, not {version}. "
+                       f"Check at the {MACHINE}: agb status")
+        log.warning("updated to %s; restarting", version)
+        if not await asyncio.to_thread(is_the_service, cli.service_state):
+            return say(f"✅ Updated to {version}. Restart the bridge to use it (it is not running as the service).")
+        say(f"✅ Updated to {version}. The bridge restarts now: back in a few seconds.")
+        await outbox_empty()
+        os._exit(UPDATE_EXIT)
+    finally:
+        UPDATING.pop("v", None)
+
+
+def is_the_service(service_state):
+    """Is THIS process the background service (so the service manager starts it again after an exit)?
+    Not when run as `agb bridge` in a terminal, or as a test, while the real service runs too.
+    The service's pid is this process, or its parent (macOS: caffeinate around the bridge)."""
+    flag = os.environ.get("AB_TEST_SERVICE_FLAG")  # tests: this file existing = "you are the service"
+    if flag:
+        return os.path.exists(flag)
+    state, pid = service_state()
+    return state == "running" and bool(pid) and str(pid) in (str(os.getpid()), str(os.getppid()))
+
+
+async def update_loop():
+    await asyncio.sleep(UPDATE_FIRST)
+    while True:
+        try:
+            await check_for_update()
+        except Exception:
+            log.exception("update check failed")
+        await asyncio.sleep(UPDATE_EVERY)
+
+
+async def check_for_update():
+    if not update.checks_enabled():
+        return
+    latest = await asyncio.to_thread(update.latest_version)
+    if not latest or not update.newer(latest):
+        return
+    kv_set("update_latest", latest)
+    if kv_get("update_told") != latest:
+        kv_set("update_told", latest)
+        update_notice(latest, await asyncio.to_thread(update.whats_new, latest))
+    if update.auto_enabled() and update.method() != "other":
+        asyncio.create_task(auto_update(latest))
+
+
+async def auto_update(version, wait=60):
+    """Only once nothing is going on, so a turn, an approval or a question is never cut off."""
+    if UPDATING.get("waiting"):
+        return
+    UPDATING["waiting"] = version
+    try:
+        while update.auto_enabled() and update.newer(version):
+            if not busy_somewhere() and not update_blocker_waiting():
+                break
+            await asyncio.sleep(wait)
+        else:
+            return
+    finally:
+        UPDATING.pop("waiting", None)
+    await do_update(version, auto=True)
+
+
+def update_blocker_waiting():
+    return sys.platform == "win32" and bool(tmuxctl.names())
+
+
 # ---- Telegram -----------------------------------------------------------------
 
 PAIR = {"code": None, "fails": 0}
 STALE = {"count": 0}
-TG_COMMANDS = [("help", "commands"), ("list", "sessions"), ("new", "start a session"), ("use", "pick the active session"),
+TG_COMMANDS = [("help", "commands"), ("list", "sessions"), ("new", "start a session"), ("resume", "past conversations, all folders"), ("use", "pick the active session"),
                ("end", "close a session (asks first)"),
                ("status", "active session state"), ("log", "last terminal lines"),
                ("stop", "press Esc"), ("mode", "auto or manual"), ("queue", "deliver when idle"),
@@ -1971,7 +2244,7 @@ async def handle_tg_callback(client, q):
             await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
                           text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
         return
-    fm = re.fullmatch(r"([0-9a-f]{4}):(up|back|use|mk|hl|p\d+|d\d+|h\d+|s\d+|[ar]:[a-z]+)", arg) if action == "f" else None
+    fm = re.fullmatch(r"([0-9a-f]{4}):(up|back|use|mk|hl|all|here|p\d+|d\d+|h\d+|s\d+|[ar]:[a-z]+)", arg) if action == "f" else None
     if fm:
         toast, start = picker_tap(fm[1], fm[2])
         await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], **({"text": toast} if toast else {}))
@@ -2011,6 +2284,17 @@ async def handle_tg_callback(client, q):
         elif done and message.get("message_id"):
             await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
                           text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
+        return
+    if action == "rs" and re.fullmatch(r"[0-9a-f]{4}", arg):
+        toast = closed_tap(arg)
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast)
+        if message.get("message_id"):  # the button goes: it cannot start the session twice
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=(message.get("text", "") + "\n\n→ Resuming")[:4096])
+        return
+    if action == "upd" and update.parse(arg):
+        toast = update_tap(arg)
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast)
         return
     zm = re.fullmatch(r"([0-9a-f]{4}):([ec])", arg) if action == "z" else None
     if zm:
@@ -2494,7 +2778,8 @@ async def serve():
         apps.append((public_app, PUBLIC_PORT))
     servers = [http_serve(app, "127.0.0.1", port) for app, port in apps]
     log.info("listening on 127.0.0.1:%s", ", ".join(str(port) for _, port in apps))
-    workers = [asyncio.create_task(outbox_loop()), asyncio.create_task(agy_watch_loop())]
+    workers = [asyncio.create_task(outbox_loop()), asyncio.create_task(agy_watch_loop()),
+               asyncio.create_task(update_loop())]
     if TRANSPORT == "telegram" and TG_TOKEN:
         workers.append(asyncio.create_task(telegram_loop()))
         kv_set("board_text", "")  # redraw the board after every start (it may say "bridge off")

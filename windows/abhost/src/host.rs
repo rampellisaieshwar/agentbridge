@@ -68,7 +68,7 @@ fn reply(state: &mut State, req: Value, alive: &AtomicBool) -> Result<Value> {
         // and the prompt beneath it. Screen consumers need physical rows.
         "capture" => json!({"lines":state.parser.screen().rows(0, state.cols).collect::<Vec<_>>()}),
         "info" => {
-            json!({"name":state.name,"pid":state.pid,"cols":state.cols,"rows":state.rows,"alive":alive.load(Ordering::SeqCst)})
+            json!({"name":state.name,"pid":state.pid,"cols":state.cols,"rows":state.rows,"alive":alive.load(Ordering::SeqCst),"terminals":state.subscribers.len()})
         }
         "set_option" => {
             state
@@ -87,7 +87,7 @@ fn reply(state: &mut State, req: Value, alive: &AtomicBool) -> Result<Value> {
         }
         // what the bottom bar of `attach` shows
         "status" => {
-            json!({"agent":state.options.get("@ab_agent"),"on":state.options.get("@ab_on"),"private":state.options.get("@ab_private")})
+            json!({"agent":state.options.get("@ab_agent"),"folder":state.options.get("@ab_folder"),"on":state.options.get("@ab_on"),"private":state.options.get("@ab_private")})
         }
         "get_option" => json!({"value":state.options.get(string("key")?)}),
         "resize" => {
@@ -121,6 +121,11 @@ fn reply(state: &mut State, req: Value, alive: &AtomicBool) -> Result<Value> {
         _ => json!({"error":"unknown command"}),
     })
 }
+/// Does a terminal leaving end the session? Only when it closed (no detach) and was the last one.
+fn ends_session(detached: bool, terminals_left: usize) -> bool {
+    !detached && terminals_left == 0
+}
+
 fn serve(stream: Stream, state: Arc<Mutex<State>>, alive: Arc<AtomicBool>) {
     if stream.set_nonblocking(false).is_err() {
         return;
@@ -163,6 +168,7 @@ fn serve(stream: Stream, state: Arc<Mutex<State>>, alive: Arc<AtomicBool>) {
                     }
                 }
             });
+            let mut detached = false;
             loop {
                 line.clear();
                 if !matches!(stream.read_line(&mut line), Ok(n) if n > 0) {
@@ -170,16 +176,21 @@ fn serve(stream: Stream, state: Arc<Mutex<State>>, alive: Arc<AtomicBool>) {
                 }
                 if let Ok(req) = serde_json::from_str::<Value>(&line) {
                     if req.get("cmd").and_then(Value::as_str) == Some("detach") {
+                        detached = true;
                         break;
                     }
                     let _ = reply(&mut state.lock().unwrap(), req, &alive);
                 }
             }
-            state
-                .lock()
-                .unwrap()
-                .subscribers
-                .retain(|(other, _)| *other != id);
+            let mut state = state.lock().unwrap();
+            state.subscribers.retain(|(other, _)| *other != id);
+            // Ctrl+] detaches on purpose: the session keeps running for the phone. A terminal
+            // that just went away (window closed, VS Code quit) ends the session with it, as it
+            // would end a plain agent, unless another terminal still shows it.
+            if ends_session(detached, state.subscribers.len()) {
+                debug("the terminal showing the session closed: ending it");
+                alive.store(false, Ordering::SeqCst);
+            }
             break;
         }
         let result = serde_json::from_str(&line)

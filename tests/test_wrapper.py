@@ -6,6 +6,11 @@ import importlib.machinery, importlib.util, os, re, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("AGENTBRIDGE_HOME", __import__("tempfile").mkdtemp(prefix="ab-home-"))  # never the real ~/.agentbridge
 sys.path.insert(0, ROOT)
+# A private tmux server for the WHOLE file, set before anything runs tmux. Sessions this test starts
+# would otherwise land on the user's real tmux server, and starting one re-binds the server-wide bar
+# clicks to this checkout: a later click on ON then reinstalled the real service from it.
+os.environ["TMUX_TMPDIR"] = __import__("tempfile").mkdtemp(prefix="ab-tm-")
+os.environ.pop("TMUX", None)
 from agentbridge import cli as ab
 RESULTS = []
 
@@ -103,22 +108,25 @@ subprocess.run(["tmux", "kill-session", "-t", "=ab-proj-dir"], capture_output=Tr
 p.kill()
 
 print("--- status bar (private tmux server)")
-os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="ab-tm-")
 subprocess.run(["tmux", "new-session", "-d", "-s", "ab-st", "sleep", "60"])
 def opt(name): return subprocess.run(["tmux", "show-options", "-v", "-t", "=ab-st:", name],
                                      capture_output=True, text=True).stdout
 def lit(text, label): return re.search(r"#\[([^\]]*)\] " + label + " ", text).group(1)
 CLICK = "/x/ab click"
+ab.tmuxctl.set_folder("st", "/Users/me/Work/My #1 Proj/"); ab.tmuxctl.set_agent("st", "claude")
 ab.tmuxctl.style_all(True, CLICK); left, right = opt("status-left"), opt("status-right")
-G, R, D, P = ab.tmuxctl.GREEN, ab.tmuxctl.RED, ab.tmuxctl.DIM, ab.tmuxctl.PRIVATE
-check("bar: session name block, then the agent", "ab-st" in left and ab.tmuxctl.NAME in left and "claude" in left, left)
+G, R, D = ab.tmuxctl.GREEN, ab.tmuxctl.RED, ab.tmuxctl.DIM
+check("bar: the folder on the left, as on disk (a # kept literal), nothing else",
+      "] My ##1 Proj " in left and ab.tmuxctl.NAME in left and "ab-st" not in left and "claude" not in left, left)
 check("on: ON green, OFF dimmed", lit(right, "ON") == G and lit(right, "OFF") == D, right)
 check("no instruction text", "click" not in left + right, left + right)
-check("shared: private is red", lit(right, "private") == R, right)
+check("shared: the switch says public, green", lit(right, " public") == G and "] private " not in right, right)
+check("the name in the middle, as the phone shows it", "▸ st" in opt("window-status-current-format")
+      and "centre" in opt("status-justify"), opt("window-status-current-format"))
 ab.tmuxctl.style_all(False, CLICK); right = opt("status-right")
 check("off: OFF red, ON dimmed", lit(right, "OFF") == R and lit(right, "ON") == D, right)
 ab.tmuxctl.set_private("st", True); ab.tmuxctl.style_all(True, CLICK); right = opt("status-right")
-check("private: private is green", lit(right, "private") == P, right)
+check("private: the switch says private, red", lit(right, "private") == R and "public" not in right, right)
 check("private session not shared", ab.tmuxctl.shared_names() == [] and ab.tmuxctl.names() == ["st"])
 check("each switch is its own click area", all(f"range=user|{r}" in opt("status-left") + right
                                                 for r in ("on", "off", "private")))

@@ -111,6 +111,7 @@ pub fn attach(name: &str) -> Result<()> {
     let mut clicked: Option<Instant> = None;
     let mut expected: Option<Status> = None;
     let mut detached = false;
+    let mut buttons = Buttons::default();
     loop {
         if !connected.load(Ordering::SeqCst) {
             break;
@@ -172,10 +173,25 @@ pub fn attach(name: &str) -> Result<()> {
                     bytes.push_str(&wrap_paste(&text, paste_mode.load(Ordering::SeqCst)));
                 }
                 Event::Mouse(m) if want_capture => {
+                    let bar_row = bar.as_ref().and_then(|bar| bar.lock().unwrap().row());
                     let on_bar = bar.as_ref().and_then(|bar| {
                         let bar = bar.lock().unwrap();
                         (bar.row() == Some(m.row)).then(|| bar.hit(m.column))
                     });
+                    // codex and agy don't select text themselves: abhost does, as a terminal would
+                    if !mouse.any() {
+                        if let Some(bar) = &bar {
+                            if select(&mut bar.lock().unwrap(), m, on_bar.is_some())? {
+                                continue;
+                            }
+                        }
+                    }
+                    if mouse.any() {
+                        let last_row = bar_row.map(|row| row.saturating_sub(1));
+                        for e in buttons.route(m, on_bar.is_some(), last_row) {
+                            bytes.push_str(&encode_mouse(e, mouse));
+                        }
+                    }
                     match on_bar {
                         Some(action) => {
                             if let (Some(action), MouseEventKind::Down(MouseButton::Left)) =
@@ -193,7 +209,7 @@ pub fn attach(name: &str) -> Result<()> {
                                 }
                             }
                         }
-                        None if mouse.any() => bytes.push_str(&encode_mouse(m, mouse)),
+                        None if mouse.any() => {} // sent above
                         // the agent did not ask for the mouse: the wheel stays Up/Down
                         None => match m.kind {
                             MouseEventKind::ScrollUp => bytes.push_str(&"\x1b[A".repeat(3)),
@@ -270,7 +286,7 @@ fn resize(name: &str, cols: u16, rows: u16, with_bar: bool) -> Result<()> {
 fn status(name: &str) -> Result<Status> {
     let value = request(name, serde_json::json!({"cmd":"status"}))?;
     Ok(Status {
-        agent: value["agent"].as_str().unwrap_or("claude").to_owned(),
+        folder: value["folder"].as_str().unwrap_or("").to_owned(),
         on: value["on"] == "1",
         private: value["private"] == "1",
     })
@@ -394,6 +410,90 @@ impl MouseWanted {
     }
     fn any(self) -> bool {
         self.0 & (Self::PRESS | Self::DRAG | Self::MOVE) != 0
+    }
+}
+
+/// A drag over the session, for agents that don't take the mouse (codex, agy): abhost has the mouse
+/// for the bar, so the terminal can't select. Shown reversed while dragging; letting go copies it
+/// to the clipboard and clears it, as tmux does on the Mac. True when the event was used for that.
+fn select(bar: &mut Bar, m: crossterm::event::MouseEvent, on_bar: bool) -> Result<bool> {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    match m.kind {
+        Down(Left) if !on_bar => bar.select_start(m.row, m.column),
+        Drag(Left) if bar.selecting() => {
+            bar.select_to(m.row, m.column);
+            bar.draw(&mut std::io::stdout())?;
+        }
+        Up(Left) if bar.selecting() => {
+            if let Some(text) = bar.select_end().filter(|text| !text.trim().is_empty()) {
+                crate::clipboard::copy(&text);
+            }
+            bar.draw(&mut std::io::stdout())?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// What the agent has been told about the mouse buttons. A release the agent never gets leaves
+/// it thinking the button is still down, and Claude Code then grows its selection on every move
+/// until the next click. That happened when a drag ended on the bar row (whose events the bar
+/// keeps), and can happen when the Windows console reports a release late or not at all.
+#[derive(Default)]
+struct Buttons {
+    held: Option<crossterm::event::MouseButton>,
+}
+
+impl Buttons {
+    /// The events to send the agent for one event from the terminal. `last_row`: the session's
+    /// bottom row (the bar is under it), where a drag or release over the bar is moved to.
+    fn route(
+        &mut self,
+        mut m: crossterm::event::MouseEvent,
+        on_bar: bool,
+        last_row: Option<u16>,
+    ) -> Vec<crossterm::event::MouseEvent> {
+        use crossterm::event::MouseEventKind::{Down, Drag, Moved, Up};
+        if on_bar {
+            // The bar keeps its own clicks; a drag or release that ends over it still belongs
+            // to the agent, which is selecting.
+            match (m.kind, self.held) {
+                (Up(_) | Drag(_), Some(_)) => {
+                    if let Some(row) = last_row {
+                        m.row = row;
+                    }
+                }
+                _ => return vec![],
+            }
+        }
+        let release = |b| crossterm::event::MouseEvent { kind: Up(b), ..m };
+        let mut out = vec![];
+        match m.kind {
+            Down(b) => {
+                // a new press while the agent thinks one is still down: finish that one first
+                if let Some(old) = self.held.replace(b) {
+                    out.push(release(old));
+                }
+            }
+            Up(_) => {
+                if self.held.take().is_none() {
+                    return out; // nothing the agent knows of is down
+                }
+            }
+            // The console still says "button down" after the release was sent: just a move.
+            Drag(_) if self.held.is_none() => {
+                m.kind = Moved;
+            }
+            // A move with no button down, but no release was seen: send the release first.
+            Moved => {
+                if let Some(old) = self.held.take() {
+                    out.push(release(old));
+                }
+            }
+            _ => {}
+        }
+        out.push(m);
+        out
     }
 }
 
@@ -547,6 +647,77 @@ mod tests {
         assert_eq!(encode_key(KeyCode::F(1), KeyModifiers::NONE), "\x1bOP");
         assert_eq!(encode_key(KeyCode::F(5), KeyModifiers::NONE), "\x1b[15~");
         assert_eq!(encode_key(KeyCode::Char('é'), KeyModifiers::NONE), "é");
+    }
+
+    fn mev(kind: crossterm::event::MouseEventKind, row: u16) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_selection_always_ends_when_the_button_is_let_go() {
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::MouseEventKind::{Down, Drag, Moved, Up};
+        let kinds = |v: Vec<crossterm::event::MouseEvent>| -> Vec<_> {
+            v.iter().map(|e| (e.kind, e.row)).collect()
+        };
+        // a normal select: press, drag, let go, move -> the move is only a move
+        let mut b = Buttons::default();
+        assert_eq!(
+            kinds(b.route(mev(Down(Left), 3), false, Some(8))),
+            [(Down(Left), 3)]
+        );
+        assert_eq!(
+            kinds(b.route(mev(Drag(Left), 4), false, Some(8))),
+            [(Drag(Left), 4)]
+        );
+        assert_eq!(
+            kinds(b.route(mev(Up(Left), 4), false, Some(8))),
+            [(Up(Left), 4)]
+        );
+        assert_eq!(kinds(b.route(mev(Moved, 2), false, Some(8))), [(Moved, 2)]);
+        // the drag ends over the bar: the release reaches the agent, on the last session row
+        let mut b = Buttons::default();
+        b.route(mev(Down(Left), 3), false, Some(8));
+        assert_eq!(
+            kinds(b.route(mev(Drag(Left), 9), true, Some(8))),
+            [(Drag(Left), 8)]
+        );
+        assert_eq!(
+            kinds(b.route(mev(Up(Left), 9), true, Some(8))),
+            [(Up(Left), 8)]
+        );
+        assert_eq!(kinds(b.route(mev(Moved, 2), false, Some(8))), [(Moved, 2)]);
+        // clicks on the bar with nothing held stay the bar's
+        let mut b = Buttons::default();
+        assert!(b.route(mev(Down(Left), 9), true, Some(8)).is_empty());
+        assert!(b.route(mev(Up(Left), 9), true, Some(8)).is_empty());
+        // the release never came: the first plain move releases first
+        let mut b = Buttons::default();
+        b.route(mev(Down(Left), 3), false, Some(8));
+        assert_eq!(
+            kinds(b.route(mev(Moved, 1), false, Some(8))),
+            [(Up(Left), 1), (Moved, 1)]
+        );
+        // the console keeps saying "held" after the release: moves, not drags
+        assert_eq!(
+            kinds(b.route(mev(Drag(Left), 0), false, Some(8))),
+            [(Moved, 0)]
+        );
+        // a new press while one is still down: the old one is released first
+        let mut b = Buttons::default();
+        b.route(mev(Down(Left), 3), false, Some(8));
+        assert_eq!(
+            kinds(b.route(mev(Down(Left), 6), false, Some(8))),
+            [(Up(Left), 6), (Down(Left), 6)]
+        );
+        // a stray release the agent never saw a press for is dropped
+        let mut b = Buttons::default();
+        assert!(b.route(mev(Up(Left), 3), false, Some(8)).is_empty());
     }
 
     #[test]

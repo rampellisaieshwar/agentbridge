@@ -1,5 +1,6 @@
 mod bar;
 mod client;
+mod clipboard;
 mod host;
 mod process_tree;
 mod registry;

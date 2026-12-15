@@ -67,7 +67,7 @@ pipx install agentbridge-tg
 agentbridge setup
 ```
 
-The Windows wheel includes `abhost.exe`; users do not need Rust. Setup stores the bot token in Windows Credential Manager when available, installs a Task Scheduler task, and guides Telegram pairing. Use `agb claude` or `agb codex` to start a session and Ctrl+] to detach. The bottom bar works as on the Mac: click ON, OFF or private. Because the bar takes the mouse, hold Shift while dragging to use the terminal's own selection; `AGENTBRIDGE_BAR=0` hides the bar. Bridged Codex sessions may show a warning that a command-line configuration override requires embedded mode: AgentBridge passes its hooks to Codex with `-c` so that only bridged sessions get them. The warning is harmless. Windows support is a preview, tested on Windows 11; see [the hand-test checklist](windows/HANDTEST.md).
+The Windows wheel includes `abhost.exe`; users do not need Rust. Setup stores the bot token in Windows Credential Manager when available, installs a Task Scheduler task, and guides Telegram pairing. Use `agb claude` or `agb codex` to start a session. Ctrl+] detaches and leaves the session running for the phone; closing the terminal window ends it. The bottom bar works as on the Mac: click ON, OFF or public/private. Because the bar takes the mouse, hold Shift while dragging to use the terminal's own selection; `AGENTBRIDGE_BAR=0` hides the bar. Bridged Codex sessions may show a warning that a command-line configuration override requires embedded mode: AgentBridge passes its hooks to Codex with `-c` so that only bridged sessions get them. The warning is harmless. Windows support is a preview, tested on Windows 11; see [the hand-test checklist](windows/HANDTEST.md).
 
 ## What setup does
 
@@ -96,7 +96,7 @@ To start a normal unbridged session at any time, bypass the alias:
 command claude
 ```
 
-Bridged tmux sessions show a status bar: the session name, the agent, then three clickable switches. `ON` is green while the bridge runs and `OFF` red when it is stopped; `private` is green when the session is hidden from the phone and red when the phone can see it. Dragging over text in a bridged session selects it and copies it to the clipboard when you let go, even while the agent is using the mouse.
+Bridged tmux sessions show a status bar: the folder the session runs in on the left (two sessions in one folder show the same), the name as the phone shows it (`▸ name`) in the middle, which tells them apart, then three clickable switches. `ON` is green while the bridge runs and `OFF` red when it is stopped; the last switch says `public` in green while the phone can see the session and `private` in red once it is hidden (click it to switch). **Working at the computer.** When you type a prompt in a terminal that shows the session, its permission prompts and questions stay in that terminal: the phone is not asked. A turn sent from the phone, or a session no terminal shows (started from the phone, or detached), asks the phone as before. **Closing the terminal ends the session**, as it would end a plain agent: closing the window or tab, quitting VS Code or a dropped ssh connection quits the agent too, unless another terminal still shows the session. To leave a session running for the phone, detach instead (Ctrl+B then D; on Windows Ctrl+]). When closing a terminal ends a session, the phone says so, with **↩ Resume** (asks your PIN) to carry on with the same conversation from the phone. A session started from the phone keeps running until `/end`; once you open it in a terminal (`agb attach <name>`), closing that terminal ends it. Dragging over text works as in a plain terminal: while the agent uses the mouse (Claude Code does), the agent selects and copies; otherwise (codex, agy) the selection shows reversed and is copied to the clipboard when you let go (on Windows abhost does this, since the bar holds the mouse).
 
 ### CLI commands
 
@@ -113,6 +113,11 @@ Bridged tmux sessions show a status bar: the session name, the agent, then three
 | `agb pin [--clear\|--reset]` | Set the 4–32 character PIN that `/new` and `/unlock` ask for (at the computer only). Changing or removing it asks for the current PIN; `--reset` replaces a forgotten one. The phone is told every time the PIN is set, changed, reset or removed. |
 | `agb voice-setup [--remove] [--model small\|base]` | Install or remove local speech-to-text for voice notes (`whisper-cpp`, `ffmpeg`, and model). |
 | `agb agy-setup [--remove]` | Install or remove the `agentbridge` `agy` plugin (inert outside bridged sessions). |
+| `agb doctor` | Check the whole setup: bot, pairing, PIN, the background bridge (running, and the same copy and version as this command), the hook program, the agents, the bar's clicks, and each session as the phone sees it (public or private). Says what to fix; the output has no tokens or chat ids, so it can be pasted into a bug report. |
+| `agb update [--check]` | Update AgentBridge the way it was installed (Homebrew, npm, pipx or uv), check the new version runs, then restart the bridge. `--check` only says whether there is a newer version. On Windows, close the sessions first (their files are locked while they run). |
+| `agb autoupdate [on\|off]` | Let the bridge update itself (default `off`). When on, it waits until nothing is in progress (no turn the phone is waiting on, no approval or question pending), updates, tells the phone, and restarts. Open sessions keep running. |
+
+**Updates.** About once a day the bridge checks PyPI for a newer AgentBridge. When there is one it tells the phone once (with up to three points from the release notes and an **⬆️ Update now** button that asks for your PIN), and `agb status` and `agb claude` mention it. Turn the check off with `UPDATE_CHECK=0` in `~/.agentbridge/config.env`. `agb --version` prints the installed version.
 
 Other utility commands: `agb toggle`, `agb new <name> <dir> [--mode manual|auto]`, `agb logs`, `agb pair`, `agb unpair`, `agb bridge` (foreground), and `agb service install|uninstall|status`.
 
@@ -137,6 +142,7 @@ Send these in the paired Telegram chat (also shown by `/help`):
 | *(any text while busy)* | Claude: typed into Claude's own queue at once (it reads it at its next step), with a **Stop & do this now** button. Codex / agy: held, with **Queue**, **Stop & send** and **Cancel** buttons. |
 | `y <id>` / `n <id>` | Allow or deny a pending approval by its 4-character id, e.g. `y a12f` (or tap the inline buttons). |
 | `/help` | List the commands. |
+| `/resume [codex\|agy]` | Past conversations from every folder, newest first (like Ctrl+A in Claude's `/resume`); tap one to continue it in its own folder. In `/new` ↩, **🌐 All folders** does the same. |
 | `/send` | Send previously attached photos/files without adding text. |
 
 Any other plain text is sent to the active session when idle, or reply to a session's message to address that session directly. Messages starting with `!`, `&`, or `#` are refused so they cannot trigger shell escapes in the agent prompt. Replies longer than four Telegram chunks are sent as the first chunk plus a `.md` attachment.

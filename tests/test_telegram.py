@@ -14,6 +14,16 @@ ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")},
        "AB_TRANSPORT": "telegram", "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "",
        "AB_TG_BASE": f"http://127.0.0.1:{API}", "AB_TG_POLL": "1", "AB_TG_ERROR_WAIT": "1", "AB_TG_AUTH_WAIT": "2", "AB_HOOK_PORT": str(HOOK),
        "AB_WORK_TICK": "0.5", "AB_WORK_GRACE": "4",  # working indicator: fast for the test
+       "AB_CLOSE_WAIT": "3",  # a closed terminal: how long the bridge waits for the session to end
+       # updates: the fake API also plays PyPI; "updating" runs a script; the new version is a script too
+       "AB_PYPI_URL": "http://127.0.0.1:18799/pypi/agentbridge-tg/json", "AB_UPDATE_FIRST": "1",
+       "AB_UPDATE_EVERY": "2", "AB_INSTALL_METHOD": "pipx",
+       "AB_RELEASE_NOTES_URL": "http://127.0.0.1:18799/notes/v{version}",
+       "AB_UPDATE_CMD": json.dumps(["sh", "-c", f"test -f {ROOT}/.ab-test/tg/update-fails && "
+                                    "{ echo 'pip: could not reach the index' >&2; exit 3; }; "
+                                    f"echo updated > {ROOT}/.ab-test/tg/updated.txt"]),
+       "AB_VERSION_BIN": ROOT + "/.ab-test/tg/bin/new-version",
+       "AB_TEST_SERVICE_FLAG": ROOT + "/.ab-test/tg/is-service",
        "AB_RUN_DIR": RUN, "AB_DB": T + "/tg.db", "AB_APPROVAL_TTL": "30",
        "AB_CLAUDE_BIN": T + "/bin/fakeclaude",  # /new starts this: asks to trust, then looks idle
        "CLAUDE_CONFIG_DIR": T + "/claude-home",  # past conversations for /new ↩ Resume
@@ -24,6 +34,7 @@ LOCK = threading.Lock()
 UPDATES, CALLS, FAIL_NEXT, RESULTS = [], [], [], []
 EDITED = {}
 DOWN, BADAUTH = [False], [False]
+PYPI = [__import__("agentbridge").__version__]  # what the fake PyPI says is the newest version
 FILES = {}
 seq = [100]
 
@@ -67,7 +78,12 @@ class Api(http.server.BaseHTTPRequestHandler):
                 EDITED[body.get("message_id")] = body.get("text")
         self.reply(200, {"ok": True, "result": {"message_id": len(CALLS)}})
 
-    def do_GET(self):  # file downloads: /file/bot<token>/<file_path>
+    def do_GET(self):  # file downloads: /file/bot<token>/<file_path>; and PyPI's JSON for update checks
+        if self.path.startswith("/pypi/"):
+            return self.reply(200, {"info": {"version": PYPI[0]}})
+        if self.path.startswith("/notes/"):  # GitHub release notes, for "what's new"
+            return self.reply(200, {"body": "Intro line.\n- **Faster start.** Sessions open sooner.\n"
+                                            "- **Doctor.** agb doctor checks the setup.\n- third\n- fourth"})
         m = re.match(r"/file/bot([^/]+)/(.+)", self.path)
         if not m or m[1] != TOKEN:
             return self.reply(404, {"ok": False})
@@ -943,6 +959,39 @@ if hp:
     check("... and the held session is closed", subprocess.run(["tmux", "has-session", "-t", "=ab-sub"], env=ENV,
                                                                capture_output=True).returncode != 0)
 check("/new in the bridge's own folder refused", say_and_expect(f"/new {ROOT} claude", "AgentBridge's own folder"))
+print("    past conversations from every folder (/resume, 🌐 All folders)")
+OTHER = os.path.realpath(PROJ) + "/other"; os.makedirs(OTHER, exist_ok=True)
+OHIST = T + "/claude-home/projects/" + re.sub(r"[^A-Za-z0-9]", "-", OTHER); os.makedirs(OHIST, exist_ok=True)
+OID = "66666666-aaaa-4aaa-8aaa-000000000006"
+open(f"{OHIST}/{OID}.jsonl", "w").write(json.dumps(
+    {"type": "user", "cwd": OTHER, "message": {"role": "user", "content": "planogram audit in other"}}) + "\n")
+lst = say_and_expect("/resume", r"Claude conversations in every folder \(5\)")
+check("/resume lists every folder's conversations, each with its folder",
+      lst and "📂 other" in lst["text"] and "📂 sub" in lst["text"] and "planogram audit in other" in lst["text"], lst)
+check("/resume has no Back or This-folder button (no folder was picked)",
+      lst and ":back" not in json.dumps(lst) and ":here" not in json.dumps(lst), lst)
+check("/resume codex|agy accepted, junk refused", say_and_expect("/resume nonsense", "Use /resume, /resume codex"))
+hp = re.search(r"f:([0-9a-f]{4}):h0", json.dumps(lst or {}))
+if hp:
+    n = len(sent()); tap(f"f:{hp[1]}:h0", message_id=86)
+    check("tapping one asks the PIN, naming its folder", expect(r"PIN to resume the Claude conversation “planogram audit in other” in .*other", start=n))
+    msg("4826"); trust = expect(r"trust this folder", start=n, secs=15)
+    args = open(T + "/new-args.txt").read() if os.path.exists(T + "/new-args.txt") else ""
+    check("it resumes that conversation in ITS folder", f"--resume {OID}" in args
+          and subprocess.run(["tmux", "has-session", "-t", "=ab-other"], env=ENV, capture_output=True).returncode == 0, args)
+    if trust:
+        tap("k:other"); time.sleep(1.5)
+lst = say_and_expect(f"/new {PROJ}/sub claude resume", r"conversations here \(4\)")
+ap = re.search(r"f:([0-9a-f]{4}):all", json.dumps(lst or {}))
+check("a folder's list offers 🌐 All folders", ap, lst)
+if ap:
+    k = len(sent("editMessageText")); tap(f"f:{ap[1]}:all", message_id=87)
+    e = expect(r"every folder \(5\)", "editMessageText", k)
+    check("🌐 All folders switches the same message to every folder, with 📂 This folder only + Back",
+          e and ":here" in json.dumps(e) and ":back" in json.dumps(e), e)
+    k = len(sent("editMessageText")); tap(f"f:{ap[1]}:here", message_id=87)
+    check("📂 This folder only switches back", expect(r"conversations here \(4\)", "editMessageText", k))
+shutil.rmtree(OHIST, ignore_errors=True)
 print("--- /end and /exit from the phone")
 def alive(name): return subprocess.run(["tmux", "has-session", "-t", f"=ab-{name}"], env=ENV, capture_output=True).returncode == 0
 if alive("proj-one"):
@@ -965,6 +1014,151 @@ if alive("proj-one"):
 check("/end of a missing session", say_and_expect("/end nosuch", "No session nosuch"))
 subprocess.run(["tmux", "kill-session", "-t", "=ab-proj-one"], capture_output=True, env=ENV)
 shutil.rmtree(OUT, ignore_errors=True)
+
+print("--- a closed terminal ends a session: the phone is told, with Resume")
+CLOSED_CONV = "7d1c2a3b-0000-4000-8000-00000000c105"
+SHUT_DIR = __import__("tempfile").mkdtemp(prefix="ab-shut-") + "/shut proj"; os.makedirs(SHUT_DIR)
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-shut", "sleep 300"], env=ENV)
+hook_as("shut", "SessionStart", {"session_id": CLOSED_CONV, "source": "startup"})
+n = len(sent())
+hook_as("shut", "TerminalClosed", {"agent": "claude", "folder": SHUT_DIR})
+time.sleep(0.5); subprocess.run(["tmux", "kill-session", "-t", "=ab-shut"], env=ENV)  # what agb does next
+m = expect(r"▸ shut</b>\s+Ended: its terminal at the .* was closed", start=n, secs=10)
+check("phone told the session ended because its terminal closed, with ↩ Resume in its folder",
+      m and "rs:" in json.dumps(m.get("reply_markup")) and os.path.basename(SHUT_DIR) in json.dumps(m.get("reply_markup"), ensure_ascii=False),
+      m or [b.get("text") for b in sent()[n:]])
+token = re.search(r"rs:([0-9a-f]{4})", json.dumps(m.get("reply_markup") if m else {}))
+n = len(sent()); tap(f"rs:{token[1] if token else '0000'}", text=m["text"] if m else "")
+p = expect(r"Send your PIN to resume the Claude conversation", start=n)
+check("↩ Resume asks for the PIN to resume that conversation in that folder", p and SHUT_DIR in p["text"],
+      p or [b.get("text") for b in sent()[n:]] + [b.get("text") for b in sent("answerCallbackQuery")[-2:]])
+k = len(sent("answerCallbackQuery")); tap(f"rs:{token[1] if token else '0000'}")
+check("the button works once", expect("expired", "answerCallbackQuery", k))
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-still", "sleep 300"], env=ENV)
+n = len(sent()); hook_as("still", "TerminalClosed", {"agent": "claude", "folder": SHUT_DIR})
+time.sleep(4.5)
+check("another terminal still shows it (session runs on): nothing said", not expect("still.*Ended", start=n, secs=0.5))
+subprocess.run(["tmux", "kill-session", "-t", "=ab-still"], env=ENV)
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-hide", "sleep 300"], env=ENV)
+subprocess.run([ROOT + "/.venv/bin/python", "-c", "from agentbridge.drivers import tmux; tmux.set_private('hide', True)"], env=ENV)
+n = len(sent()); hook_as("hide", "TerminalClosed", {"agent": "claude", "folder": SHUT_DIR})
+subprocess.run(["tmux", "kill-session", "-t", "=ab-hide"], env=ENV)
+check("a private session: the phone hears nothing", not expect("hide", start=n, secs=4))
+
+print("--- agb doctor / the bridge's health")
+r = httpx.get(f"http://127.0.0.1:{HOOK}/health", timeout=10)
+check("health needs the hook token", r.status_code == 403, r.status_code)
+token = open(RUN + "/hook_token").read().strip()
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-dpub", "sleep 300"], env=ENV)
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-dpriv", "sleep 300"], env=ENV)
+subprocess.run([ROOT + "/.venv/bin/python", "-c", "from agentbridge.drivers import tmux; tmux.set_private('dpriv', True)"], env=ENV)
+h = httpx.get(f"http://127.0.0.1:{HOOK}/health", headers={"X-AB-Hook": token}, timeout=10).json()
+check("health: version, this copy, which sessions the phone sees",
+      h.get("version") == __import__("agentbridge").__version__ and h.get("prefix")
+      and h["sessions"].get("dpub") is True and h["sessions"].get("dpriv") is False, h)
+d = subprocess.run([ROOT + "/.venv/bin/agentbridge", "doctor"], env={**ENV, "AB_HOOK_PORT": str(HOOK)},
+                   capture_output=True, text=True, timeout=120)
+out = d.stdout + d.stderr
+check("doctor: talks to the bridge, same copy", "OK    Bridge: " in out and "same copy" in out, out)
+check("doctor: each session, public / private as the phone sees it",
+      "Session dpub: " in out and "public" in out and "Session dpriv: " in out and "private" in out, out)
+check("doctor: no bot token or chat id in its output", TOKEN not in out and str(ME) not in out, out)
+check("doctor: ends with a verdict; exit 1 exactly when something FAILs",
+      "Bridge service" in out and ("FAIL  " in out) == (d.returncode == 1)
+      and ("problem(s) above" in out or "All good" in out), out)
+for nm in ("dpub", "dpriv"):
+    subprocess.run(["tmux", "kill-session", "-t", "=ab-" + nm], env=ENV)
+
+print("--- someone working at the terminal: approvals stay there")
+import pty as _pty
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-desk", "-x", "80", "-y", "20", "sleep 300"], env=ENV)
+_pid, _fd = _pty.fork()
+if _pid == 0:  # a terminal showing the session
+    os.environ.clear(); os.environ.update({**ENV, "TERM": "xterm-256color"}); os.environ.pop("TMUX", None)
+    os.execvp("tmux", ["tmux", "attach", "-t", "=ab-desk"])
+for _ in range(50):
+    if subprocess.run(["tmux", "display", "-p", "-t", "=ab-desk:", "#{session_attached}"], env=ENV,
+                      capture_output=True, text=True).stdout.strip() == "1":
+        break
+    time.sleep(0.1)
+POL.note_prompt(RUN, "desk")  # typed at the terminal
+n = len(sent())
+r = hook_event("desk", "PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "rm -rf desk-local"}})
+check("typed at the terminal, terminal open: no decision from the bridge (the agent asks there)",
+      r.json() == {}, r.text)
+check("... and nothing on the phone", not expect("desk-local", start=n, secs=2))
+POL.mark_remote(RUN, "desk", "do it"); POL.note_prompt(RUN, "desk")  # this turn came from the phone
+n = len(sent()); res = []
+th = threading.Thread(target=lambda: res.append(hook_event("desk", "PermissionRequest",
+                      {"tool_name": "Bash", "tool_input": {"command": "rm -rf desk-remote"}}, timeout=60)))
+th.start()
+m = expect("desk-remote", start=n)
+check("a turn sent from the phone: the approval goes to the phone even with the terminal open", m, m)
+aid = re.search(r"y:([0-9a-f]{4})", json.dumps(m.get("reply_markup") if m else {}))
+tap(f"n:{aid[1] if aid else '0000'}"); th.join(15)
+check("... and the phone's answer is used", res and res[0].json().get("decision") == "deny", res and res[0].text)
+os.close(_fd); os.waitpid(_pid, 0)
+POL.note_prompt(RUN, "desk")  # typed at the terminal, but no terminal shows it now (detached)
+n = len(sent()); res = []
+th = threading.Thread(target=lambda: res.append(hook_event("desk", "PermissionRequest",
+                      {"tool_name": "Bash", "tool_input": {"command": "rm -rf desk-left"}}, timeout=60)))
+th.start()
+m = expect("desk-left", start=n)
+check("no terminal shows it (left for the phone): the phone is asked", m, m)
+aid = re.search(r"y:([0-9a-f]{4})", json.dumps(m.get("reply_markup") if m else {}))
+tap(f"n:{aid[1] if aid else '0000'}"); th.join(15)
+subprocess.run(["tmux", "kill-session", "-t", "=ab-desk"], env=ENV)
+
+print("--- update available")
+os.makedirs(T + "/bin", exist_ok=True)
+open(T + "/bin/new-version", "w").write("#!/bin/sh\necho agentbridge 0.9.0\n"); os.chmod(T + "/bin/new-version", 0o755)
+n = len(sent()); time.sleep(3)
+check("same version on PyPI: nothing said", not expect("is available", start=n, secs=1))
+PYPI[0] = "0.9.0"
+m = expect(r"AgentBridge 0\.9\.0 is available", start=n, secs=8)
+check("newer on PyPI: phone told, with what's new and Update now",
+      m and "releases/tag/v0.9.0" in m["text"] and "upd:0.9.0" in json.dumps(m.get("reply_markup")), m)
+check("what's new: up to 3 short points from the release notes, then the link",
+      m and "• Faster start\n• Doctor\n• third\nMore: " in m["text"] and "fourth" not in m["text"], m)
+time.sleep(4.5)
+check("told once per version, not every check", len([b for b in sent()[n:] if "0.9.0 is available" in b["text"]]) == 1)
+k = len(sent("answerCallbackQuery")); tap("upd:0.0.1")
+check("Update now for an older version: nothing to do", expect("Already on", "answerCallbackQuery", k))
+n = len(sent()); tap("upd:0.9.0")
+check("Update now asks for the PIN", expect(r"Send your PIN to update AgentBridge to 0\.9\.0", start=n))
+open(T + "/update-fails", "w").write("x")
+msg("4826")
+check("a failed update says why and how to do it by hand",
+      expect(r"did not finish.*could not reach the index.*pipx upgrade agentbridge-tg", start=n, secs=15))
+os.remove(T + "/update-fails")
+n = len(sent()); tap("upd:0.9.0"); expect("Send your PIN", start=n); msg("4826")
+done = expect(r"Updated to 0\.9\.0", start=n, secs=15)
+check("PIN -> the update runs, the new version is checked", done and os.path.exists(T + "/updated.txt"), done)
+check("not running as the service: asked to restart it, not exited", done and "Restart the bridge" in done["text"]
+      and P.poll() is None, done)
+from agentbridge import config as abconfig
+abconfig.write_config({"AUTOUPDATE": "1"}); os.remove(T + "/updated.txt")
+n = len(sent()); PYPI[0] = "0.9.0"  # still newer than this bridge
+open(T + "/bin/new-version", "w").write("#!/bin/sh\necho agentbridge 0.9.1\n")
+PYPI[0] = "0.9.1"
+m = expect(r"AgentBridge 0\.9\.1 is available", start=n, secs=8)
+check("automatic updates on: phone told it updates itself, no button", m and "updates itself" in m["text"]
+      and "upd:" not in json.dumps(m.get("reply_markup") or {}), m)
+check("... and it updates without a tap", expect(r"Updated to 0\.9\.1", start=n, secs=15) and os.path.exists(T + "/updated.txt"))
+abconfig.write_config({"AUTOUPDATE": "0", "UPDATE_CHECK": "0"}); PYPI[0] = "0.9.2"; n = len(sent()); time.sleep(4.5)
+check("UPDATE_CHECK=0: no checks, nothing said", not expect("0.9.2", start=n, secs=1))
+abconfig.write_config({"UPDATE_CHECK": "1"})
+# the bridge IS the service: after the update it says so, then exits for the service manager to restart it
+open(T + "/is-service", "w").write("x"); abconfig.write_config({"AUTOUPDATE": "1"})
+open(T + "/bin/new-version", "w").write("#!/bin/sh\necho agentbridge 0.9.3\n")
+n = len(sent()); PYPI[0] = "0.9.3"
+said = expect(r"Updated to 0\.9\.3\. The bridge restarts now", start=n, secs=15)
+t0 = time.time()
+while P.poll() is None and time.time() - t0 < 25:
+    time.sleep(0.2)
+check("as the service: says it restarts (message sent first), then exits for the service manager",
+      said and P.poll() == 75, (said, P.poll()))
+os.remove(T + "/is-service"); abconfig.write_config({"AUTOUPDATE": "0"}); PYPI[0] = __import__("agentbridge").__version__
 
 print("--- restart")
 P.terminate(); P.wait()

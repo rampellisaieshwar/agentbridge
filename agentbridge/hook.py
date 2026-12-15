@@ -80,6 +80,15 @@ def post(body, timeout):
         return json.load(r)
 
 
+def terminal_closed(name, agent, folder):
+    """Tell the bridge a terminal showing `name` was closed (it says so on the phone, with
+    ↩ Resume, if that ended the session). Best effort: the terminal is going away."""
+    try:
+        post({"session": name, "event": "TerminalClosed", "payload": {"agent": agent, "folder": folder}}, 2)
+    except Exception:  # no bridge running, no token yet: nothing to tell
+        pass
+
+
 def deny_tool(reason, agy=False):
     if agy or AGENT == "agy":
         print(json.dumps({"decision": "deny", "reason": reason}))
@@ -94,7 +103,10 @@ def pre_tool(session, payload, agy=False):
         from agentbridge import policy
         # Typed at the Mac: the person is right there, so the agent behaves exactly as without
         # the bridge. Started from the phone (or unknown): the remote block list applies.
-        if not policy.turn_is_remote(run_dir(), session, payload.get("last_user_input")):
+        remote = policy.turn_is_remote(run_dir(), session, payload.get("last_user_input"))
+        if payload.get("last_user_input") is not None:  # agy: no prompt hook, so note it here
+            policy.remember_turn(run_dir(), session, remote)
+        if not remote:
             return
         reason = policy.check(payload.get("tool_name", ""), payload.get("tool_input") or {},
                               os.environ.get("AB_PROJECT") or payload.get("cwd") or os.getcwd(),

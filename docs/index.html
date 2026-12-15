@@ -163,8 +163,8 @@ section { padding-block: 88px; border-top: 1px solid var(--line) }
 .tbar .f { flex: 1; min-width: 0; overflow: hidden }
 .tbar .on { background: #6cbf84; color: #0b1a10; font-weight: 700 }
 .tbar .off { background: #d9534f; color: #fff; font-weight: 700 }
-.tbar .sh { background: #d9534f; color: #fff }
-.tbar .pv { background: #3f7a55; color: #fff }
+.tbar .sh { background: #6cbf84; color: #0b1a10; font-weight: 700 }
+.tbar .pv { background: #d9534f; color: #fff; font-weight: 700 }
 .legend { display: flex; flex-wrap: wrap; gap: 10px 24px; margin-top: 26px; color: var(--muted); font-size: .88rem }
 .legend span { display: inline-flex; align-items: center; gap: 8px }
 .legend i { font: 600 .72rem/1 var(--mono); font-style: normal; padding: 4px 7px; border-radius: 4px }
@@ -353,7 +353,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
   <div class="hero">
     <div class="wrap">
       <div>
-        <p class="eyebrow">Open source · macOS · Linux · Windows preview · v0.4.4</p>
+        <p class="eyebrow">Open source · macOS · Linux · Windows preview · v0.4.5</p>
         <h1 style="margin-top:14px">Your coding agents, <em>in your pocket.</em><span class="caret" aria-hidden="true"></span></h1>
         <p class="lede">AgentBridge connects the Claude Code, Codex and agy sessions running on your Mac to a private Telegram chat. Approve a command, answer a question, or send the next prompt from your phone. The work keeps running on your Mac, in the same terminal you left.</p>
         <div class="agents" aria-label="Supported agents"><span>claude</span><span>codex</span><span>agy</span></div>
@@ -388,7 +388,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
 <pre><span class="dim">❯</span> yes, commit it with a short message
 <span class="dim">⏺</span> Bash(git commit -m "Fix due-date timezone offset")
   <span class="dim">⎿</span> [main 4e1c2a9] Fix due-date timezone offset</pre>
-          <div class="bar"><span class="sess">ab-webapp</span><span class="grow">claude</span><span class="on">ON</span><span class="offd">OFF</span><span class="priv" style="background:#d9534f">private</span></div>
+          <div class="bar"><span class="sess">ab-webapp</span><span class="grow">claude</span><span class="on">ON</span><span class="offd">OFF</span><span class="priv" style="background:#6cbf84;color:#0b1a10;font-weight:700">public</span></div>
         </div>
       </div>
     </div>
@@ -436,7 +436,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
   <span class="y">Do you want to proceed?</span>
   <span class="d">❯ 1. Yes   2. No</span>
   <span class="d">Also sent to your phone · a12f</span></pre>
-            <div class="tbar"><span class="n">ab-webapp</span><span class="f">claude</span><span class="on">ON</span><span>OFF</span><span class="sh">private</span></div>
+            <div class="tbar"><span class="n">webapp</span><span class="f" style="text-align:center">▸ webapp</span><span class="on">ON</span><span>OFF</span><span class="sh">public</span></div>
           </div>
           <figcaption><b>Claude Code waiting for approval.</b> The same prompt is on your phone with Allow and Deny. Answer on either.</figcaption>
         </figure>
@@ -450,7 +450,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
 
 <span class="d">•</span> Login is limited to 5 tries per minute per IP.
   The limit is in config/limits.ts.</pre>
-            <div class="tbar"><span class="n">ab-api</span><span class="f">codex</span><span class="on">ON</span><span>OFF</span><span class="sh">private</span></div>
+            <div class="tbar"><span class="n">api</span><span class="f" style="text-align:center">▸ api</span><span class="on">ON</span><span>OFF</span><span class="sh">public</span></div>
           </div>
           <figcaption><b>Codex finished a turn.</b> You started it from the phone, so the reply goes back to your chat.</figcaption>
         </figure>
@@ -462,9 +462,9 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
   <span class="y">run_command</span>  git rm scripts/export_v1.sh
 
   <span class="d">Enter to allow · Esc to cancel</span></pre>
-            <div class="tbar"><span class="n">ab-tools</span><span class="f">agy</span><span class="on">ON</span><span>OFF</span><span class="pv">private</span></div>
+            <div class="tbar"><span class="n">tools</span><span class="f" style="text-align:center">▸ tools</span><span class="on">ON</span><span>OFF</span><span class="pv">private</span></div>
           </div>
-          <figcaption><b>agy in a private session.</b> Green <code>private</code> means the phone can't see this one. Click it to share again.</figcaption>
+          <figcaption><b>agy in a private session.</b> Red <code>private</code> means the phone can't see this one. Click it to make it <code>public</code> again.</figcaption>
         </figure>
         <figure class="tw" style="margin:0">
           <div class="tt" aria-hidden="true"><div class="chrome"><i></i><i></i><i></i></div>
@@ -475,7 +475,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
 <span class="d">❯</span> write the changelog for 2.4
 <span class="d">⏺</span> Write(CHANGELOG.md)
   <span class="d">⎿</span> Added 14 lines</pre>
-            <div class="tbar"><span class="n">ab-docs</span><span class="f">claude</span><span>ON</span><span class="off">OFF</span><span class="sh">private</span></div>
+            <div class="tbar"><span class="n">ab-docs</span><span class="f">claude</span><span>ON</span><span class="off">OFF</span><span class="sh">public</span></div>
           </div>
           <figcaption><b>Bridge switched off.</b> Red <code>OFF</code>: nothing goes to the phone. Click <code>ON</code> in any session to turn it back on.</figcaption>
         </figure>
@@ -483,8 +483,8 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
       <div class="legend">
         <span><i style="background:#6cbf84;color:#0b1a10">ON</i> bridge running</span>
         <span><i style="background:#d9534f;color:#fff">OFF</i> bridge stopped</span>
-        <span><i style="background:#d9534f;color:#fff">private</i> phone can see this session</span>
-        <span><i style="background:#3f7a55;color:#fff">private</i> hidden from the phone</span>
+        <span><i style="background:#6cbf84;color:#0b1a10">public</i> phone can see this session</span>
+        <span><i style="background:#d9534f;color:#fff">private</i> hidden from the phone</span>
       </div>
     </div>
   </section>
@@ -503,7 +503,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
         <article><span class="ic">/watch</span><h3>Watch mode</h3><p>Follow a session's work started at the desk: replies, notifications and session-end notices. Unwatch to go quiet again.</p></article>
         <article><span class="ic">files</span><h3>Photos and files</h3><p>Send a screenshot, a file or an album and the agent gets the paths on your Mac. Up to 20 MB each; files older than a week are cleaned up.</p></article>
         <article><span class="ic">voice</span><h3>Voice notes, local</h3><p>Optional. Speech is transcribed on your Mac with whisper.cpp, and you confirm the text before it is sent.</p></article>
-        <article><span class="ic">private</span><h3>Per-session privacy</h3><p>Click <code>private</code> in the tmux status bar to hide a session from the phone. Click again to share it.</p></article>
+        <article><span class="ic">private</span><h3>Per-session privacy</h3><p>Click <code>public</code> (green) in the status bar to hide a session from the phone: it turns into a red <code>private</code>. Click again to make it public. The middle of the bar shows the session name as the phone shows it.</p></article>
         <article><span class="ic">ON / OFF</span><h3>One-click on and off</h3><p>Turn the whole bridge off from the status bar or with <code>agb off</code>. Your sessions keep running either way.</p></article>
       </div>
     </div>
@@ -601,6 +601,9 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
             <tr><td><code>agb kill</code> <i>name</i></td><td>End a session.</td></tr>
             <tr><td><code>agb private</code> / <code>share</code></td><td>Hide a session from the phone, or show it again.</td></tr>
             <tr><td><code>agb token</code></td><td>Set or <code>--clear</code> the bot token.</td></tr>
+            <tr><td><code>agb doctor</code></td><td>Check the whole setup and say what to fix. Safe to paste into a bug report.</td></tr>
+            <tr><td><code>agb update</code></td><td>Update the way you installed it, then restart the bridge. The phone tells you when there is a new version, with an Update now button (PIN).</td></tr>
+            <tr><td><code>agb autoupdate</code></td><td><code>on</code>: update by itself once nothing is in progress. Off by default.</td></tr>
             <tr><td><code>agb pin</code></td><td>Set the PIN for <code>/new</code> and <code>/unlock</code>. Changing it asks for the current one; <code>--reset</code> if you forgot it. Your phone is told about every change.</td></tr>
             <tr><td><code>agb voice-setup</code></td><td>Install or <code>--remove</code> voice transcription.</td></tr>
             <tr><td><code>agb agy-setup</code></td><td>Install or <code>--remove</code> the agy plugin.</td></tr>
@@ -685,7 +688,7 @@ footer { border-top: 1px solid var(--line); padding-block: 56px 48px }
         <details><summary>What happens when my Mac sleeps or the lid is closed?</summary><p>A sleeping Mac can't receive messages. On the charger the bridge keeps it awake (unless you choose <code>never</code>). On battery the Mac sleeps normally. Messages older than 5 minutes are skipped when it wakes, so resend anything important.</p></details>
         <details><summary>Can I still run an agent without the bridge?</summary><p>Yes. <code>command claude</code> runs the plain CLI. You can also hide a running session with <code>agb private</code>, or switch the whole bridge off with <code>agb off</code>.</p></details>
         <details><summary>Does it need Claude Code's skip-permissions mode?</summary><p>No. Approvals are the point: permission prompts come to your phone as buttons. Launches with permission-bypass flags pass straight through unbridged.</p></details>
-        <details><summary>Does it work on Windows or Linux?</summary><p>Windows 10 and 11 are supported as a preview. Install with <code>pipx install agentbridge-tg</code> in PowerShell; the package includes its own small session host (<code>abhost.exe</code>) in place of tmux, so nothing else is needed. Sessions start with <code>agb claude</code> or <code>agb codex</code>, and Ctrl+] detaches. The token goes in Windows Credential Manager and the bridge runs from Task Scheduler. The bottom bar works as on the Mac: click ON, OFF or private. Hold Shift while dragging to select text in the terminal. On Linux (any distribution with systemd and tmux 3.0+, e.g. Ubuntu 20.04 LTS or newer) install tmux and run <code>curl -LsSf https://rampellisaieshwar.github.io/agentbridge/install.sh | sh</code>: it installs with <a href="https://docs.astral.sh/uv/">uv</a>, which brings its own Python, so the system Python does not matter. <code>pipx install agentbridge-tg</code> also works where Python 3.10+ is installed. The bridge runs as a systemd user service that starts at login; to keep it running while logged out, run <code>sudo loginctl enable-linger $USER</code>. The token is kept in a config file only you can read, and keep-awake uses <code>systemd-inhibit</code>.</p></details>
+        <details><summary>Does it work on Windows or Linux?</summary><p>Windows 10 and 11 are supported as a preview. Install with <code>pipx install agentbridge-tg</code> in PowerShell; the package includes its own small session host (<code>abhost.exe</code>) in place of tmux, so nothing else is needed. Sessions start with <code>agb claude</code> or <code>agb codex</code>. Ctrl+] detaches and leaves the session running for the phone; closing the terminal window ends it. The token goes in Windows Credential Manager and the bridge runs from Task Scheduler. The bottom bar works as on the Mac: click ON, OFF or public/private. Hold Shift while dragging to select text in the terminal. On Linux (any distribution with systemd and tmux 3.0+, e.g. Ubuntu 20.04 LTS or newer) install tmux and run <code>curl -LsSf https://rampellisaieshwar.github.io/agentbridge/install.sh | sh</code>: it installs with <a href="https://docs.astral.sh/uv/">uv</a>, which brings its own Python, so the system Python does not matter. <code>pipx install agentbridge-tg</code> also works where Python 3.10+ is installed. The bridge runs as a systemd user service that starts at login; to keep it running while logged out, run <code>sudo loginctl enable-linger $USER</code>. The token is kept in a config file only you can read, and keep-awake uses <code>systemd-inhibit</code>.</p></details>
         <details><summary>How do I uninstall it?</summary><p>Run <code>agb service uninstall</code>, <code>agb agy-setup --remove</code> and <code>agb voice-setup --remove</code> if you used them, and <code>agb token --clear</code>. Then <code>brew uninstall agentbridge</code> (or <code>pipx uninstall agentbridge-tg</code>) and <code>rm -rf ~/.agentbridge</code>. Remove the AgentBridge alias lines from <code>~/.zshrc</code> or <code>~/.bashrc</code>.</p></details>
       </div>
     </div>

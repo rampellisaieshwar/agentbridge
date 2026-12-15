@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Drag-to-copy in bridged sessions. Mouse mode (needed for the bar) used to hand every drag to
-Claude Code whenever it asked for the mouse, so copying worked only sometimes. Sends real mouse
+"""Drag in bridged sessions: tmux's normal behaviour. When the agent asks for the mouse (Claude Code)
+the drag goes to it and it selects/copies itself; otherwise tmux selects and letting go copies to the
+system clipboard. (0.4.3-0.4.4 forced tmux's yellow selection; the user did not want that.) Sends real mouse
 events to a tmux client on a private tmux server (never the user's sessions or clipboard).
 Run: .venv/bin/python tests/test_mousecopy.py"""
 import os, shutil, sys, tempfile, time
@@ -63,15 +64,26 @@ try:
     real("-L", SOCK, "new-session", "-d", "-s", "keeper", "sleep", "120")  # keeps the server up between cases
     flag, got = drag(t.PREFIX + "wants", True)
     check("agent asks for the mouse (like Claude Code)", flag == "1", flag)
-    check("bridged session: drag copies even though the agent has the mouse", got == "HELLO WORL", got)
+    check("bridged session: the agent has the mouse -> the drag goes to it, no tmux selection", got is None, got)
     flag, got = drag(t.PREFIX + "plain", False)
     check("bridged session: drag copies when the agent does not ask for the mouse", got == "HELLO WORL", got)
+    real("-L", SOCK, "new-session", "-d", "-s", t.PREFIX + "look", "sleep 60")
+    t.style_session("look", True)
+    win = lambda opt: real("-L", SOCK, "show-options", "-wv", "-t", f"={t.PREFIX}look:", opt).stdout.strip()
+    check("tmux's selection looks like a terminal's (reversed, not yellow)", win("mode-style") == "reverse",
+          win("mode-style"))
+    check("no [line/lines] counter in the corner", win("copy-mode-position-format") == "",
+          win("copy-mode-position-format"))
+    other = real("-L", SOCK, "show-options", "-gwv", "mode-style").stdout.strip()
+    check("other tmux sessions keep tmux's look", "yellow" in other, other)
     flag, got = drag("other", True)
     check("non-AgentBridge tmux session keeps tmux's behaviour (drag goes to the app)", got is None, got)
 finally:
     real("-L", SOCK, "kill-server")
 
 check("bind_copy is part of the bar setup", "bind_copy()" in open(t.__file__).read())
+check("an older forced binding on the server is replaced by tmux's default",
+      "#{||:#{pane_in_mode},#{mouse_any_flag}}" in open(t.__file__).read())
 
 bad = [n for n, ok in R if not ok]
 print(f"\n{len(R) - len(bad)}/{len(R)} passed"); print("failed:", bad)

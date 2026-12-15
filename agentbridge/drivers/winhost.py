@@ -207,9 +207,44 @@ def new_session(name, directory, env, command, columns=120, lines=40):
 
 
 def attach(name):
+    """Show the session here. abhost ends it when this window closes and no other window shows it
+    (Ctrl+] detaches and leaves it running); the bridge is told, so the phone can offer ↩ Resume."""
+    what = (agent(name), folder(name))  # read now: once it has ended, nothing can say
+    handler = _on_window_close(lambda: _tell_closed(name, *what))
     # the Python that a click on the bottom bar runs `agentbridge click` with
     subprocess.run([_binary(), "attach", "--name", PREFIX + name], check=False,
                    env={**os.environ, "AGENTBRIDGE_PYTHON": sys.executable})
+    del handler  # kept alive until here: Windows calls it while the window closes
+
+
+def _tell_closed(name, agent_name, directory):
+    from .. import hook
+    hook.terminal_closed(name, agent_name, directory)
+
+
+def _on_window_close(callback):
+    """Run callback when the console window closes (CTRL_CLOSE_EVENT); Windows allows ~5 s."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    kind = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+
+    def handle(event):
+        if event == 2:  # CTRL_CLOSE_EVENT
+            callback()
+        return 0  # then Windows' usual handling
+
+    handler = kind(handle)
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, True)
+    return handler
+
+
+def attached(name):
+    """How many windows show this session now (0: e.g. started from the phone, or detached)."""
+    try:
+        return int(_request("info", name).get("terminals") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def show_message(name, text):

@@ -1,5 +1,6 @@
 """tmux operations shared by the `ab` command and the bridge."""
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -209,15 +210,15 @@ def clipboard_command():
 
 
 def bind_copy():
-    """Mouse mode (needed for the bar) hands a drag to the agent whenever the agent asks for the mouse,
-    and Claude Code asks for it on and off, so drag-to-copy worked only sometimes. In AgentBridge
-    sessions a drag now always starts tmux's own selection, and letting go copies it to the system
-    clipboard. Other tmux sessions keep tmux's usual behaviour."""
+    """A drag goes where tmux normally sends it: to the agent when the agent asks for the mouse
+    (Claude Code then selects and copies the text itself, as in a plain terminal), otherwise to
+    tmux's selection. 0.4.3-0.4.4 always started tmux's selection in AgentBridge sessions (yellow
+    highlight, [0/0] in the corner), which users did not want: this puts tmux's default back on
+    servers that still have it. When tmux's selection is used, letting go copies it to the
+    system clipboard. Other tmux sessions keep tmux's usual behaviour."""
     ours = "#{m:" + PREFIX + "*,#{session_name}}"
-    # Forward the drag (send-keys -M) when already selecting, or when the agent wants the mouse
-    # outside our sessions; otherwise start a selection.
     tmux("bind-key", "-n", "MouseDrag1Pane", "if-shell", "-F",
-         "#{?pane_in_mode,1,#{?" + ours + ",0,#{mouse_any_flag}}}", "send-keys -M", "copy-mode -M")
+         "#{||:#{pane_in_mode},#{mouse_any_flag}}", "send-keys -M", "copy-mode -M")
     clip = clipboard_command()
     copy = f"send-keys -X copy-pipe-and-cancel '{clip}'" if clip else "send-keys -X copy-pipe-and-cancel"
     for table in ("copy-mode", "copy-mode-vi"):
@@ -229,9 +230,17 @@ def bind_copy():
 BAR = "bg=#1b2530,fg=#8796a5"          # the bar itself; also an unlit switch
 NAME = "bg=#2b3947,fg=#e7edf3"         # session name block
 DIM = BAR
-GREEN = "bg=#6cbf84,fg=#0b1a10,bold"   # lit ON
-RED = "bg=#d9534f,fg=#ffffff,bold"     # lit OFF / session visible to the phone
-PRIVATE = "bg=#3f7a55,fg=#ffffff"      # hidden from the phone
+GREEN = "bg=#6cbf84,fg=#0b1a10,bold"   # lit ON / public (the phone can see the session)
+RED = "bg=#d9534f,fg=#ffffff,bold"     # lit OFF / private (hidden from the phone)
+# The privacy switch says what the session is now. Both labels are as wide as each other, so the
+# switch does not move when clicked.
+PRIVACY_LABEL = {False: " public", True: "private"}
+
+
+def tmux_at_least(major, minor):
+    """tmux -V says e.g. "tmux 3.8a", "tmux 3.0a", "tmux next-3.9"."""
+    m = re.search(r"(\d+)\.(\d+)", tmux("-V").stdout)
+    return bool(m) and (int(m[1]), int(m[2])) >= (major, minor)
 
 
 def switch(range_name, label, style):
@@ -239,21 +248,32 @@ def switch(range_name, label, style):
 
 
 def style_session(name, bridge_on, click_command=None):
-    """Bar:  [ab-name] agent .............. [ON][OFF][private]
+    """Bar:  [folder] ...... ▸ name ...... [ON][OFF][public|private]
+    The left shows the folder the session runs in, as it is on disk (two sessions in one folder
+    show the same); the middle tells them apart with the name the phone uses.
     The lit one of ON (green) / OFF (red) is the bridge state; the other is dim.
-    private is green when the session is hidden from the phone, red when the phone can see it."""
+    The last switch says "public" (green) while the phone can see the session and "private" (red)
+    once it is hidden; a click flips it. The middle shows the name as the phone shows it."""
     if click_command:
         bind_clicks(click_command)
         tmux("set-option", "-t", pane(name), "mouse", "on")  # clicks need mouse mode
     private = is_private(name)
-    left = f"#[{NAME}] {PREFIX}{name} #[{BAR}] {agent(name)} "
+    where = os.path.basename(folder(name).rstrip("/")) or name
+    left = f"#[{NAME}] {where.replace('#', '##')} #[{BAR}] "  # ## : a literal # in tmux formats
     right = (switch("on", "ON", GREEN if bridge_on else DIM)
              + switch("off", "OFF", DIM if bridge_on else RED)
-             + switch("private", "private", PRIVATE if private else RED))
+             + switch("private", PRIVACY_LABEL[private], RED if private else GREEN))
+    middle = f"#[{NAME}] ▸ {name} #[{BAR}]"  # the name as Telegram shows it (▸ name)
     for option, value in (("status-style", BAR), ("status-left-length", "80"),
                           ("status-left", left), ("status-right-length", "40"), ("status-right", right),
-                          ("window-status-format", ""), ("window-status-current-format", "")):
+                          ("status-justify", "absolute-centre" if tmux_at_least(3, 2) else "centre"),
+                          ("window-status-format", ""), ("window-status-current-format", middle)):
         tmux("set-option", "-t", pane(name), option, value)
+    # Agents that don't take the mouse (codex, agy) get tmux's own selection when you drag. Make it look
+    # like a terminal's: reversed text, not tmux's yellow, and no [line/lines] counter in the corner.
+    # (copy-mode-position-format is tmux 3.5+; older tmux just keeps its counter.)
+    for option, value in (("mode-style", "reverse"), ("copy-mode-position-format", "")):
+        tmux("set-option", "-w", "-t", pane(name), option, value)
 
 
 def style_all(bridge_on, click_command=None):
@@ -277,8 +297,41 @@ def new_session(name, directory, env, command, columns=120, lines=40):
 
 
 def attach(name):
-    """Show the session in this terminal (replaces the current process)."""
-    os.execvp(TMUX_BIN, [TMUX_BIN, "attach-session", "-t", session(name)])
+    """Show the session in this terminal, until it ends or the terminal leaves it (never returns).
+
+    Ctrl+B then D (tmux's detach) leaves the session running, for the phone. Closing the terminal
+    (the window or tab, quitting VS Code, a dropped ssh) ends the session, as it would end a plain
+    agent, unless another terminal still shows it. A session no terminal shows (started from the
+    phone) keeps running; once a terminal shows it, closing that terminal ends it."""
+    import signal
+    if os.environ.get("TMUX"):  # already inside tmux: hand over to tmux as before
+        os.execvp(TMUX_BIN, [TMUX_BIN, "attach-session", "-t", session(name)])
+    hung = []
+    what = (agent(name), folder(name))  # read now: once it has ended, nothing can say
+    client = subprocess.Popen([TMUX_BIN, "attach-session", "-t", session(name)])
+
+    def hangup(signum, _frame):  # the terminal went away
+        hung.append(signum)
+        if client.poll() is None:
+            client.send_signal(signal.SIGHUP)
+
+    signal.signal(signal.SIGHUP, hangup)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is the agent's (tmux sends it on)
+    code = client.wait()
+    if code and not hung:
+        time.sleep(0.3)  # tmux saw the hangup first: ours is on its way
+    if hung:
+        from .. import hook
+        hook.terminal_closed(name, *what)  # first: the bridge notes the conversation to resume
+        end_if_unseen(name)
+    os._exit(code if code >= 0 else 1)  # the terminal may be gone: nothing to flush to
+
+
+def end_if_unseen(name):
+    """End the session when no terminal shows it any more (its last terminal was closed)."""
+    clients = tmux("list-clients", "-t", session(name), "-F", "#{client_pid}")
+    if clients.returncode == 0 and not clients.stdout.strip():
+        kill(name)
 
 
 def kill(name):

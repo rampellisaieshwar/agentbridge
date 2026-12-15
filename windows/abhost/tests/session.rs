@@ -89,7 +89,7 @@ fn control_session() {
         .unwrap_or(socket)
         .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
         .unwrap();
-    let mut attached = Stream::connect(local).unwrap();
+    let mut attached = Stream::connect(local.borrow()).unwrap();
     writeln!(attached, "{}", json!({"cmd":"attach"})).unwrap();
     let mut input = attached.try_clone().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -138,8 +138,48 @@ fn control_session() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         json!({"value":"value"})
     );
-    assert!(run(&["kill", "--name", "test"]).status.success());
-    child.0.wait().unwrap();
+    // Two terminals show the session; one window closes (connection gone, no detach): the
+    // other still shows it, so the session keeps running.
+    // (No reader thread: it would hold a second handle and keep the connection open. The
+    // screen the host sends on attach fits in the socket buffer.)
+    let attach = || {
+        let mut stream = Stream::connect(local.borrow()).unwrap();
+        writeln!(stream, "{}", json!({"cmd":"attach"})).unwrap();
+        stream
+    };
+    let terminals = || {
+        let out = run(&["info", "--name", "test"]);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["terminals"].clone()
+    };
+    assert_eq!(terminals(), json!(0), "after a detach no terminal shows it");
+    let first = attach();
+    let second = attach();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        terminals(),
+        json!(2),
+        "the host counts the terminals showing it"
+    );
+    drop(first);
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        matches!(child.0.try_wait(), Ok(None)),
+        "closing one of two terminals ended the session"
+    );
+    // The last terminal closes: the session ends with it, like a plain agent.
+    drop(second);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while matches!(child.0.try_wait(), Ok(None)) {
+        assert!(
+            Instant::now() < deadline,
+            "closing the last terminal left the session running"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while dir.join("test.json").exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
     assert!(!dir.join("test.json").exists());
     assert!(!run(&["info", "--name", "test"]).status.success());
     fs::remove_dir_all(dir).unwrap();
