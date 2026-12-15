@@ -182,6 +182,38 @@ def bind_clicks(command):
          "select-window -t =")
     for old in ("MouseDown1StatusLeft", "MouseDown1StatusRight"):  # earlier versions bound these
         tmux("unbind-key", "-n", old)
+    bind_copy()
+
+
+def clipboard_command():
+    """The command that puts stdin on the system clipboard, or None (tmux then only sends OSC 52)."""
+    if shutil.which("pbcopy"):
+        return "pbcopy"
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        return "wl-copy"
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            return "xclip -selection clipboard"
+        if shutil.which("xsel"):
+            return "xsel -bi"
+    return None
+
+
+def bind_copy():
+    """Mouse mode (needed for the bar) hands a drag to the agent whenever the agent asks for the mouse,
+    and Claude Code asks for it on and off, so drag-to-copy worked only sometimes. In AgentBridge
+    sessions a drag now always starts tmux's own selection, and letting go copies it to the system
+    clipboard. Other tmux sessions keep tmux's usual behaviour."""
+    ours = "#{m:" + PREFIX + "*,#{session_name}}"
+    # Forward the drag (send-keys -M) when already selecting, or when the agent wants the mouse
+    # outside our sessions; otherwise start a selection.
+    tmux("bind-key", "-n", "MouseDrag1Pane", "if-shell", "-F",
+         "#{?pane_in_mode,1,#{?" + ours + ",0,#{mouse_any_flag}}}", "send-keys -M", "copy-mode -M")
+    clip = clipboard_command()
+    copy = f"send-keys -X copy-pipe-and-cancel '{clip}'" if clip else "send-keys -X copy-pipe-and-cancel"
+    for table in ("copy-mode", "copy-mode-vi"):
+        tmux("bind-key", "-T", table, "MouseDragEnd1Pane", "if-shell", "-F", ours,
+             copy, "send-keys -X copy-pipe-and-cancel")
 
 
 # Bar colours (24-bit; tmux maps them down on terminals without true colour).

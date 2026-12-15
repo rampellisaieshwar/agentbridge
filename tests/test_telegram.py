@@ -13,6 +13,7 @@ TOKEN, ME, STRANGER = "123:fake-token-value", 111, 222
 ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")},
        "AB_TRANSPORT": "telegram", "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "",
        "AB_TG_BASE": f"http://127.0.0.1:{API}", "AB_TG_POLL": "1", "AB_TG_ERROR_WAIT": "1", "AB_TG_AUTH_WAIT": "2", "AB_HOOK_PORT": str(HOOK),
+       "AB_WORK_TICK": "0.5", "AB_WORK_GRACE": "4",  # working indicator: fast for the test
        "AB_RUN_DIR": RUN, "AB_DB": T + "/tg.db", "AB_APPROVAL_TTL": "30",
        "AB_CLAUDE_BIN": T + "/bin/fakeclaude",  # /new starts this: asks to trust, then looks idle
        "CLAUDE_CONFIG_DIR": T + "/claude-home",  # past conversations for /new ↩ Resume
@@ -474,7 +475,7 @@ check("photo saved in the bridge inbox, largest size", inbox and open(inbox[-1],
 check("photo + caption sent at once: caption + file path, one line, then Enter",
       "what is in this screenshot?" in keys and sent_files(keys) == ["JPEGDATA-p1"] and enters(keys) == 1
       and keys[-1] in "\r\n", repr(keys[-120:]))
-check("phone told it was sent", expect("Sent", start=n))
+check("phone shown Claude working (instead of Sent.)", expect("Claude is working", start=n))
 claude_pane(); n = len(sent()); photo("p2")
 check("photo without caption: held, phone told", expect("1 file attached", start=n) and typed(2) == "")
 msg("compare this with the design")
@@ -618,6 +619,50 @@ pane_shows(CODEX_IDLE); k = len(sent("editMessageText")); tap(f"b:{hid}:q", text
 keys = typed()
 check("it finished before the tap: Queue just sends", "whenever you can" in keys
       and expect("sent \\(it had finished\\)", "editMessageText", k), repr(keys[-80:]))
+subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
+
+print("--- working indicator and edited messages")
+def edit(message_id, text, age=0):
+    push({"edited_message": {"message_id": message_id, "date": int(time.time() - 60 - age),
+                             "edit_date": int(time.time() - age), "chat": {"id": ME, "type": "private"},
+                             "from": {"id": ME}, "text": text}})
+claude_pane(); say_and_expect("/use img", "Active session: img")
+n = len(sent()); k = len(sent("sendChatAction")); first_id = seq[0]; msg("explain the build")
+typed()
+w = expect("Claude is working", start=n)
+check("working line sent quietly, with the session name", w and w.get("disable_notification")
+      and "img" in w["text"] and "●" in w["text"], w)
+check("Telegram shows typing… while it works", expect("typing", "sendChatAction", k))
+with LOCK:
+    work_id = next((i + 1 for i, (m_, b) in enumerate(CALLS) if b is w), None)
+pane_shows(BUSY)
+e = len(sent("editMessageText"))
+check("working line updates (dots + time) while busy", expect(r"Claude is working .*0:0", "editMessageText", e, secs=4))
+d = len(sent("deleteMessage"))
+hook_as("img", "Stop", {"last_assistant_message": "BUILD-EXPLAINED"})
+gone = expect(str(work_id), "deleteMessage", d, secs=4)
+check("working line deleted when the reply comes", gone and gone.get("message_id") == work_id, sent("deleteMessage")[d:])
+check("reply still delivered", expect("BUILD-EXPLAINED"))
+time.sleep(1.2); e = len(sent("editMessageText")); time.sleep(1.5)
+check("no more updates after Stop", not [b for b in sent("editMessageText")[e:] if "working" in b.get("text", "")],
+      sent("editMessageText")[e:])
+
+claude_pane(); n = len(sent()); d = len(sent("deleteMessage")); msg("quick one"); typed()
+check("agent never looks busy: line removed after the grace time",
+      expect("Claude is working", start=n) and expect(r"message_id", "deleteMessage", d, secs=9))
+
+claude_pane(); first_id = seq[0]; msg("make the logo blue"); typed()
+claude_pane(); edit(first_id, "make the logo green")
+keys = typed()
+check("edited message: the new text goes to the same session, marked as an edit",
+      "I edited an earlier message. It now says: make the logo green" in keys and enters(keys) == 1, repr(keys[-120:]))
+claude_pane(); cmd_id = seq[0]; msg("/status"); expect("img"); n = len(sent()); edit(cmd_id, "/list")
+check("edited command: not re-run, phone told", expect("Edits only count", start=n) and typed(2) == "")
+claude_pane(); n = len(sent()); edit(first_id, "old edit", age=900); time.sleep(2)
+check("old edit ignored like an old message", typed(1) == "" and expect("older than 5", start=n), sent()[n:])
+
+claude_pane(CODEX_IDLE, "codex"); n = len(sent()); msg("codex task"); typed()
+check("Codex gets the working line too", expect("Codex is working", start=n))
 subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
 
 print("--- agy permission prompts (screen based)")

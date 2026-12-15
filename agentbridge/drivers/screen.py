@@ -10,7 +10,9 @@ def _lines(text):
 # Per agent: the process name tmux reports, the busy marker, the input-box prompt character,
 # and text that means "waiting on the user". Observed on claude 2.1.332, codex 0.172, agy 1.5.16.
 AGENTS = {
-    "claude": {"process": ("claude",), "busy": "esc to interrupt", "prompt_char": "❯",
+    # ">": Claude's ASCII fallback, drawn on Windows outside Windows Terminal (sessions the phone
+    # starts run in the background host). Seen as ">\xa0" on claude 2.1.337.
+    "claude": {"process": ("claude",), "busy": "esc to interrupt", "prompt_char": ("❯", ">"),
                "waiting": ("do you want to proceed", "esc to cancel")},
     "codex": {"process": ("codex",), "busy": "esc to interrupt", "prompt_char": "›",
               "waiting": ("hooks need review", "would you like", "allow command", "approve")},
@@ -22,7 +24,8 @@ AGENTS = {
 
 
 def _input_box(lines, prompt_char="❯"):
-    """Number of lines in a ruled input box (claude, agy), or 0 if it is not on screen."""
+    """Number of lines in a ruled input box (claude, agy), or 0 if it is not on screen.
+    prompt_char: one character or a tuple of them."""
     rules = [i for i, l in enumerate(lines) if RULE.match(l)][-2:]
     if len(rules) < 2 or len(lines) - rules[1] > 3:
         return 0

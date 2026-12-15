@@ -96,7 +96,7 @@ To start a normal unbridged session at any time, bypass the alias:
 command claude
 ```
 
-Bridged tmux sessions show a status bar: the session name, the agent, then three clickable switches. `ON` is green while the bridge runs and `OFF` red when it is stopped; `private` is green when the session is hidden from the phone and red when the phone can see it.
+Bridged tmux sessions show a status bar: the session name, the agent, then three clickable switches. `ON` is green while the bridge runs and `OFF` red when it is stopped; `private` is green when the session is hidden from the phone and red when the phone can see it. Dragging over text in a bridged session selects it and copies it to the clipboard when you let go, even while the agent is using the mouse.
 
 ### CLI commands
 
@@ -141,6 +141,8 @@ Send these in the paired Telegram chat (also shown by `/help`):
 
 Any other plain text is sent to the active session when idle, or reply to a session's message to address that session directly. Messages starting with `!`, `&`, or `#` are refused so they cannot trigger shell escapes in the agent prompt. Replies longer than four Telegram chunks are sent as the first chunk plus a `.md` attachment.
 
+- **Working indicator**: after a phone message goes in, one quiet line shows the agent working (moving dots and elapsed time) and Telegram shows *typing…*. It says when the agent is waiting on an approval or question, and it disappears when the reply arrives. Works for Claude, Codex and agy.
+- **Edited messages**: edit a message you sent to a session and the new text goes to the same session, marked as an edit, so the agent answers it. Edits to commands, answers and other messages are not re-run.
 - **Photos and files**: downloaded to `~/.agentbridge/run/inbox/<session>/` (up to 20 MB each; files older than 7 days are removed when the bridge starts) and passed as file paths in the prompt. With a caption (or an album with a caption) they are sent with that text when the session is idle; without one, they wait up to 10 minutes for your next message or `/send`.
 - **Voice notes (opt-in)**: after `agb voice-setup`, voice notes (up to 5 minutes) are transcribed locally with `whisper.cpp` + `ffmpeg`. The bot shows the transcript with **Send** and **Cancel** buttons so nothing reaches the agent unreviewed.
 - **Approvals and questions**: tool permission prompts (via the `PermissionRequest` hook for Claude/Codex, and screen polling for `agy`) arrive with **Allow** / **Deny** buttons and expire after 10 minutes. Claude's `AskUserQuestion` prompts arrive with inline option buttons (single or multi-select) plus **Type my own**. Approving at the Mac updates the phone message (agy prompts are read from the screen).

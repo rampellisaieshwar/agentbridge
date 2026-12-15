@@ -650,10 +650,12 @@ async def hook(request: Request):
     if event == "PostToolUse":
         settle_at_terminal(session, payload)
     elif event == "Stop":
+        finish_working(session)
         if hears(session, payload):
             say_reply(session, "Done", payload.get("last_assistant_message"))
         asyncio.create_task(deliver_queued(session))
     elif event == "StopFailure":
+        finish_working(session)
         if hears(session, payload):
             say(f"[{session}] Error: {payload.get('error', 'unknown')}\n"
                 f"{tail(payload.get('last_assistant_message') or '', 300)}")
@@ -668,6 +670,7 @@ async def hook(request: Request):
         if payload.get("notification_type") not in ("permission_prompt", "idle_prompt") and watching(session):
             say(f"[{session}] {payload.get('message', 'Waiting for you.')}")
     elif event == "SessionEnd":
+        finish_working(session)
         if watching(session):
             note(f"[{session}] Session ended ({payload.get('reason', 'unknown')}).")
     return {}
@@ -1450,9 +1453,113 @@ async def send_prompt(session, text, confirmation):
         warn_send(session, "idle", f"terminal send failed ({type(exc).__name__})")
         return say(f"[{session}] Could not confirm the send. Check the session before retrying.")
     if confirmation:
-        note(f"[{session}] {confirmation}")
+        if TRANSPORT == "telegram":
+            start_working(session)  # a live "working" line instead of "Sent."
+        else:
+            note(f"[{session}] {confirmation}")
     asyncio.create_task(check_hooks_heard(session, time.time()))
     return True
+
+
+# ---- working indicator (Telegram) -----------------------------------------------------
+# After a phone message goes in, one quiet line shows the agent working (●○○ dots + time) and
+# Telegram shows "typing…". It reads the screen, so Claude, Codex and agy all get it. While the
+# agent waits on an approval or question it says so; it is deleted when the agent is done.
+
+WORKING = {}  # session -> {"id": message id (None until sent), "t": start, "frame", "busy_seen", "done"}
+WORK_WAKE = asyncio.Event()
+WORK_TICK = float(os.environ.get("AB_WORK_TICK", "3"))
+WORK_GRACE = float(os.environ.get("AB_WORK_GRACE", "20"))  # time the agent may take to look busy
+WORK_MAX = 3600  # stop updating after an hour
+AGENT_NAMES = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
+DOTS = ("●○○", "○●○", "○○●")
+
+
+WORK_TRASH = []  # message ids of replaced lines, deleted by the loop
+
+
+def start_working(session):
+    old = WORKING.get(session)
+    if old and old["id"]:
+        WORK_TRASH.append(old["id"])  # a new turn: a fresh line at the bottom of the chat
+    WORKING[session] = {"id": None, "t": time.time(), "frame": 0, "busy_seen": False, "done": False}
+    WORK_WAKE.set()
+
+
+def finish_working(session):
+    entry = WORKING.get(session)
+    if entry:
+        entry["done"] = True
+        WORK_WAKE.set()
+
+
+def working_text(session, entry, waiting):
+    secs = int(time.time() - entry["t"])
+    clock = f"{secs // 60}:{secs % 60:02d}"
+    who = AGENT_NAMES.get(tmuxctl.agent(session), "The agent")
+    if waiting:
+        return f"▸ {session} · ⏸ {who} is waiting for you · {clock}"
+    return f"▸ {session} · ⏳ {who} is working {DOTS[entry['frame'] % len(DOTS)]} {clock}"
+
+
+async def working_tick(client, session, entry):
+    """One update of one session's line. -> False when the line is finished."""
+    chat = tg_chat()
+    if entry["done"] or not chat:
+        return False
+    try:
+        live = session in tmuxctl.shared_names()
+        state = await asyncio.to_thread(tmuxctl.state, session) if live else "gone"
+    except (OSError, subprocess.SubprocessError):
+        state = "unknown"
+    age = time.time() - entry["t"]
+    if state == "busy":
+        entry["busy_seen"] = True
+    elif state in ("gone", "shell") or (state == "idle" and (entry["busy_seen"] or age > WORK_GRACE)):
+        return False
+    if age > WORK_MAX:
+        if entry["id"]:
+            await tg_call(client, "editMessageText", chat_id=chat, message_id=entry["id"],
+                          text=f"▸ {session} · still working after {WORK_MAX // 60} min (no more updates)")
+        entry["id"] = None  # keep that line
+        return False
+    waiting = state == "prompt"
+    text = working_text(session, entry, waiting)
+    entry["frame"] += 1
+    if not waiting:
+        await tg_call(client, "sendChatAction", chat_id=chat, action="typing")
+    if entry["id"] is None:
+        r = await tg_call(client, "sendMessage", chat_id=chat, text=text, disable_notification=True)
+        message_id = ((r or {}).get("result") or {}).get("message_id")
+        if message_id:
+            entry["id"] = message_id
+            DB.execute("insert or replace into msg_sessions values(?,?,?)", (message_id, session, time.time()))
+    else:
+        await tg_call(client, "editMessageText", chat_id=chat, message_id=entry["id"], text=text)
+    return True
+
+
+async def working_loop():
+    async with httpx.AsyncClient(timeout=10) as client:
+        while True:
+            while WORK_TRASH and tg_chat():
+                await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=WORK_TRASH.pop())
+            for session, entry in list(WORKING.items()):
+                try:
+                    going = await working_tick(client, session, entry)
+                except Exception:
+                    log.exception("working indicator failed")
+                    going = False
+                if not going:
+                    if entry["id"] and tg_chat():
+                        await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=entry["id"])
+                    if WORKING.get(session) is entry:
+                        del WORKING[session]
+            WORK_WAKE.clear()
+            try:
+                await asyncio.wait_for(WORK_WAKE.wait(), WORK_TICK if WORKING else 60)
+            except asyncio.TimeoutError:
+                pass
 
 
 # ---- a message for a busy session ------------------------------------------------------
@@ -2156,9 +2263,10 @@ async def voice_tap(voice_id, choice):
 async def handle_tg_update(client, update):
     if "callback_query" in update:
         return await handle_tg_callback(client, update["callback_query"])
-    message = update.get("message")
+    message = update.get("message") or update.get("edited_message")
     if not message:
         return
+    edited = "message" not in update
     chat = message.get("chat", {})
     text = message.get("text") or ""
     paired = tg_chat()
@@ -2172,9 +2280,11 @@ async def handle_tg_update(client, update):
     if inserted.rowcount == 0:
         return
     kv_set("last_inbound", time.time())
-    if time.time() - int(message.get("date", 0)) > MAX_MESSAGE_AGE:
+    if time.time() - int(message.get("edit_date" if edited else "date", 0)) > MAX_MESSAGE_AGE:
         STALE["count"] += 1  # summarised once per poll by telegram_loop, not one reply each
         return
+    if edited:
+        return await take_edit(client, message)
     target = session_of_reply(message.get("reply_to_message") or {})
     if message.get("voice") or message.get("audio"):
         return await take_voice(client, message, target)
@@ -2195,7 +2305,38 @@ async def handle_tg_update(client, update):
         return await send_attachments(text, target)
     if text.lower() == "/send":
         return await send_attachments("", target)
+    if not text.startswith("/"):
+        remember_prompt(message, target)
     await handle_text(text, target=target)
+
+
+# ---- edited messages ---------------------------------------------------------------------
+# Editing a message that went to a session sends the new text to that same session, marked as
+# an edit, so the agent answers it. Edits to anything else (commands, answers, PINs) are not re-run.
+
+EDIT_PREFIX = "I edited an earlier message. It now says: "
+
+
+def remember_prompt(message, target):
+    """Which session a phone message went to, so an edit of it goes there too."""
+    session = target or active_session()
+    if session and message.get("message_id"):
+        DB.execute("insert or replace into msg_sessions values(?,?,?)",
+                   (-int(message["message_id"]), session, time.time()))  # negative: our own messages
+
+
+async def take_edit(client, message):
+    text = (message.get("text") or "").strip()
+    if text and looks_like_pin(text):
+        await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=message.get("message_id"))
+        return say("That message was your PIN, so it was deleted and NOT sent to any session.")
+    row = DB.execute("select session from msg_sessions where message_id=?",
+                     (-int(message.get("message_id") or 0),)).fetchone()
+    if not row:
+        return note("Edits only count for messages sent to a session. Send it again as a new message.")
+    if not text:
+        return note(f"[{row['session']}] Only edited text is passed on. Send it again as a new message.")
+    await handle_text(EDIT_PREFIX + text, target=row["session"])
 
 
 async def telegram_loop():
@@ -2208,7 +2349,7 @@ async def telegram_loop():
             try:
                 r = await client.post(tg_url("getUpdates"), json={
                     "offset": offset, "timeout": TG_POLL,
-                    "allowed_updates": ["message", "callback_query"]})
+                    "allowed_updates": ["message", "edited_message", "callback_query"]})
                 data = r.json()
             except (httpx.HTTPError, ValueError) as e:
                 log.warning("telegram poll failed: %s", type(e).__name__)
@@ -2324,6 +2465,7 @@ async def serve():
         workers.append(asyncio.create_task(telegram_loop()))
         kv_set("board_text", "")  # redraw the board after every start (it may say "bridge off")
         workers.append(asyncio.create_task(board_loop()))
+        workers.append(asyncio.create_task(working_loop()))
     try:
         await asyncio.gather(*servers)
     finally:

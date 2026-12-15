@@ -58,6 +58,16 @@ check("hooks still there", "PreToolUse" in _s["hooks"])
 from agentbridge import policy as _policy
 check("phone turns still block the flag", _policy.check("Bash", {"command": "agy --dangerously-skip-permissions -p hi"}, "/tmp") is not None)
 
+# Claude on Windows outside Windows Terminal (phone-started sessions) draws its prompt as ">\xa0".
+from agentbridge.drivers.screen import _lines, screen_state, screen_input_lines
+RULE_LINE = "─" * 50
+for label, prompt in (("❯ (normal)", "❯ "), ("> + no-break space (Windows background host)", ">\xa0")):
+    shown = _lines(f"✻ Churned for 7s · done 12:22 PM\n\n{RULE_LINE}\n{prompt}\n{RULE_LINE}\n"
+                   "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent\n")
+    check(f"Claude input box found with {label}",
+          screen_state(shown, "claude", recognize_welcome=True) == "idle" and screen_input_lines(shown, "claude") == 1,
+          (screen_state(shown, "claude", recognize_welcome=True), shown))
+
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
 sys.exit(1 if bad else 0)
