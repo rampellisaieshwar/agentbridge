@@ -62,6 +62,15 @@ def folder(name):
     return stored or path
 
 
+def attached(name):
+    """How many terminals show this session now (0: e.g. started from the phone, or detached)."""
+    r = tmux("display-message", "-p", "-t", pane(name), "#{session_attached}")
+    try:
+        return int(r.stdout.strip() or 0) if r.returncode == 0 else 0
+    except ValueError:
+        return 0
+
+
 def set_folder(name, directory):
     tmux("set-option", "-t", pane(name), "@ab_folder", directory)
 

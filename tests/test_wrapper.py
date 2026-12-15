@@ -32,6 +32,37 @@ check("taken name gets -2", ab.auto_name("/x/cap", {"cap"}) == "cap-2")
 check("then -3", ab.auto_name("/x/cap", {"cap", "cap-2"}) == "cap-3")
 check("odd folder", ab.auto_name("/x/_.", set()) == "claude")
 
+print("--- a session already open here that no terminal shows")
+class FakeT:
+    def __init__(self, sessions): self.s = sessions  # name -> (agent, folder, attached)
+    def names(self): return sorted(self.s)
+    def agent(self, n): return self.s[n][0]
+    def folder(self, n): return self.s[n][1]
+    def attached(self, n): return self.s[n][2]
+real_t, real_isatty, real_input = ab.tmuxctl, sys.stdin.isatty, __builtins__.input if hasattr(__builtins__, "input") else input
+import builtins
+asked = []
+def offer(sessions, args=(), answer="", tty=True, agent="claude", folder="/w/winit"):
+    ab.tmuxctl = FakeT(sessions)
+    sys.stdin.isatty = lambda: tty
+    asked.clear()
+    builtins.input = lambda prompt="": (asked.append(prompt), answer)[1]
+    try:
+        return ab.open_elsewhere(agent, folder, list(args))
+    finally:
+        ab.tmuxctl, sys.stdin.isatty, builtins.input = real_t, real_isatty, real_input
+W = "/w/winit"
+check("phone-started session here, nobody watching: offered, Enter = show it",
+      offer({"winit": ("claude", W, 0)}) == "winit" and "already open in this folder as 'winit'" in asked[0], asked)
+check("claude -r offers it too", offer({"winit": ("claude", W, 0)}, ["-r"]) == "winit")
+check("claude --resume <id> offers it too", offer({"winit": ("claude", W, 0)}, ["--resume", "95f66925-3623-454d-b9a2-72a38294b21e"]) == "winit")
+check("answer n: start a new one", offer({"winit": ("claude", W, 0)}, answer="n") is None)
+check("already shown in a terminal: not offered", offer({"winit": ("claude", W, 1)}) is None and not asked)
+check("other folder: not offered", offer({"x": ("claude", "/w/other", 0)}) is None and not asked)
+check("other agent: not offered", offer({"winit": ("codex", W, 0)}) is None and not asked)
+check("with a prompt: not offered", offer({"winit": ("claude", W, 0)}, ["fix the test"]) is None and not asked)
+check("not a terminal: not offered", offer({"winit": ("claude", W, 0)}, tty=False) is None and not asked)
+
 print("--- the bridge's own folder")
 check("bridge folder never bridged", ab.inside_bridge(ROOT) and ab.inside_bridge(ROOT + "/tests"))
 check("other folders fine", not ab.inside_bridge(os.path.dirname(ROOT)) and not ab.inside_bridge(ROOT + "-x"))

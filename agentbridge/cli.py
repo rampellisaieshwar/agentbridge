@@ -290,6 +290,36 @@ def auto_name(directory, live):
     return name
 
 
+OFFER_ARGS = {"-r", "--resume", "-c", "--continue", "resume"}
+
+
+def open_elsewhere(agent_name, directory, args):
+    """A bridged session of this agent already open in this folder that no terminal shows (one the
+    phone started, or a detached one): offer to show it instead of starting a second copy. Two
+    copies of one conversation each get half the messages (phone -> one, terminal -> the other).
+    Only for a plain start or a resume (-r/-c, with or without an id), never with a prompt."""
+    attached = getattr(tmuxctl, "attached", None)
+    folder = getattr(tmuxctl, "folder", None)
+    if not attached or not folder or not sys.stdin.isatty():
+        return None
+    if any(not (a in OFFER_ARGS or re.fullmatch(r"[0-9a-f-]{8,}", a)) for a in args):
+        return None
+    here = os.path.realpath(directory)
+    open_here = [n for n in tmuxctl.names() if tmuxctl.agent(n) == agent_name and not attached(n)
+                 and folder(n) and os.path.realpath(folder(n)) == here]
+    if not open_here:
+        return None
+    name = open_here[0]
+    try:
+        answer = input(f"agentbridge: {agent_name} is already open in this folder as '{name}', with no "
+                       f"terminal showing it (maybe started from the phone).\n"
+                       f"Show it here instead of starting another copy? [Y/n] ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    return name if answer.strip().lower() in ("", "y", "yes") else None
+
+
 def session_env(name, directory, agent_name):
     """Environment a bridged session (and so its hooks) runs with."""
     env = {"AGENTBRIDGE_SESSION": name, "AB_PROJECT": directory, "AB_AGENT": agent_name}
@@ -361,6 +391,9 @@ def cmd_agent(agent_name, args):
     if agent_name == "agy" and not os.environ.get("AB_AGY_BIN") and not agy_plugin_installed():
         print("agentbridge: not bridged (run `agb agy-setup` once to bridge agy)", file=sys.stderr)
         _exec_plain(binary, args)
+    existing = open_elsewhere(agent_name, directory, args)
+    if existing:
+        tmuxctl.attach(existing)
     name = auto_name(directory, set(tmuxctl.names()))
     size = shutil.get_terminal_size((120, 40))
     if size.columns <= 0 or size.lines <= 0:  # a terminal reporting 0x0: Python 3.10 returns it as is

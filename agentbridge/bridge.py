@@ -645,6 +645,8 @@ async def hook(request: Request):
         # Private: the phone hears nothing and decides nothing. A permission prompt simply
         # stays at the terminal (no decision = Claude asks there, as if the bridge were off).
         return {}
+    if event in ("SessionStart", "UserPromptSubmit") and payload.get("session_id"):
+        note_conversation(session, str(payload["session_id"]), event)
     if event == "PermissionRequest":
         return await wait_for_approval(request, session, payload)
     if event == "PostToolUse":
@@ -671,9 +673,41 @@ async def hook(request: Request):
             say(f"[{session}] {payload.get('message', 'Waiting for you.')}")
     elif event == "SessionEnd":
         finish_working(session)
+        DB.execute("delete from kv where k=?", (f"conv:{session}",))
         if watching(session):
             note(f"[{session}] Session ended ({payload.get('reason', 'unknown')}).")
     return {}
+
+
+# ---- one conversation open twice -----------------------------------------------------
+# Resuming a conversation that another bridged session already has open (e.g. the phone started
+# it, then `claude -r` at the terminal picked it too) gives two processes on one conversation:
+# the phone keeps typing into one while the terminal shows the other. The hooks name the
+# conversation (session_id), so the bridge notices, moves the phone to the newest copy (the one
+# just opened) and offers to end the old one.
+
+def note_conversation(session, conversation, event):
+    key = f"conv:{session}"
+    before = kv_get(key)
+    kv_set(key, conversation)
+    if event != "SessionStart" and before == conversation:
+        return
+    agent = tmuxctl.agent(session)
+    twins = [n for n in tmuxctl.shared_names()
+             if n != session and kv_get(f"conv:{n}") == conversation and tmuxctl.agent(n) == agent]
+    if not twins:
+        return
+    active = kv_get("active")
+    moved = active in twins or not active
+    if moved:
+        kv_set("active", session)
+    who = AGENT_NAMES.get(agent, agent)
+    say(f"[{session}] ⚠ This {who} conversation is also open in {', '.join(twins)}. Two copies of one "
+        f"conversation each get only some of the messages."
+        + (f"\nYour messages now go to {session} (the one just opened)." if moved else "")
+        + "\nEnd the old copy below, or keep both.")
+    for twin in twins:
+        end_command(twin)
 
 
 # ---- watch mode ---------------------------------------------------------------

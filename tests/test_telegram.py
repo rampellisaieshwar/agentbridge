@@ -665,6 +665,31 @@ claude_pane(CODEX_IDLE, "codex"); n = len(sent()); msg("codex task"); typed()
 check("Codex gets the working line too", expect("Codex is working", start=n))
 subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
 
+print("--- one conversation open in two sessions")
+for nm in ("tw", "tw-2"):
+    subprocess.run(["tmux", "new-session", "-d", "-s", "ab-" + nm, "sleep 300"], env=ENV)
+CONV = "95f66925-3623-454d-b9a2-72a38294b21e"
+hook_as("tw", "SessionStart", {"session_id": CONV, "source": "resume"})   # the phone resumed it
+say_and_expect("/use tw", "Active session: tw")
+n = len(sent())
+hook_as("tw-2", "SessionStart", {"session_id": "other-conversation", "source": "startup"})
+time.sleep(1.5)
+check("a different conversation: no warning", not expect("also open in", start=n, secs=1))
+n = len(sent())
+hook_as("tw-2", "SessionStart", {"session_id": CONV, "source": "resume"})  # claude -r at the terminal, same one
+w = expect("also open in tw", start=n)
+check("same conversation opened again: phone warned", w and "tw-2" in w["text"], w)
+check("phone messages move to the copy just opened", w and "now go to tw-2" in w["text"], w)
+check("End button offered for the old copy", expect(r"End this claude session.*z:[0-9a-f]{4}:e", start=n), sent()[n:])
+check("/status now answers for tw-2", say_and_expect("/status", r"tw-2"))
+n = len(sent()); hook_as("tw-2", "UserPromptSubmit", {"session_id": CONV}); time.sleep(1.5)
+check("no repeat warning on every prompt", not expect("also open in", start=n, secs=1))
+hook_as("tw", "SessionEnd", {"reason": "other"}); n = len(sent())
+hook_as("tw-2", "SessionStart", {"session_id": CONV, "source": "resume"}); time.sleep(1.5)
+check("after the old copy ends: no warning", not expect("also open in", start=n, secs=1))
+for nm in ("tw", "tw-2"):
+    subprocess.run(["tmux", "kill-session", "-t", "=ab-" + nm], env=ENV, capture_output=True)
+
 print("--- agy permission prompts (screen based)")
 def agy_screen(command):
     return ("Command\n" + "─" * 40 + "\nRequesting permission for:\n   " + command + "\nRun this command?\n"
