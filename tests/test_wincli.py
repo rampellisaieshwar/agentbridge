@@ -33,6 +33,44 @@ class WinCliTests(unittest.TestCase):
                     self.assertEqual(f.read().strip(), '# existing')
                 self.assertFalse(setup_wizard.remove_aliases(path))
 
+    def test_cmd_aliases_from_the_powershell_lines(self):
+        with mock.patch.object(setup_wizard.sys, 'platform', 'win32'), mock.patch.object(cli, 'launcher', return_value="C:\\Program Files\\Agent's\\agentbridge.exe"):
+            lines = setup_wizard.alias_lines(cli, ['claude', 'codex'])
+        self.assertEqual(setup_wizard.cmd_macros(lines), [
+            'claude="C:\\Program Files\\Agent\'s\\agentbridge.exe" claude $*',
+            'codex="C:\\Program Files\\Agent\'s\\agentbridge.exe" codex $*'])
+        ours = 'doskey /macrofile="C:\\x\\cmd-aliases.doskey"'
+        self.assertEqual(setup_wizard.autorun_with("", ours), ours)
+        self.assertEqual(setup_wizard.autorun_with("cls", ours), "cls & " + ours)
+        self.assertEqual(setup_wizard.autorun_with("cls & " + ours, ours), "cls & " + ours)  # once
+        self.assertEqual(setup_wizard.autorun_without("cls & " + ours, ours), "cls")
+        self.assertEqual(setup_wizard.autorun_without(ours, ours), "")
+
+    @unittest.skipUnless(os.name == "nt", "real Windows registry")
+    def test_cmd_and_pwsh_aliases_installed_and_removed(self):
+        import winreg
+        with tempfile.TemporaryDirectory() as tmp:
+            key = r"Software\AgentBridgeTest\Command Processor"
+            with mock.patch.object(setup_wizard, 'CMD_KEY', key), \
+                    mock.patch.object(setup_wizard.config, 'HOME', tmp), \
+                    mock.patch.object(setup_wizard, 'pwsh_profile', return_value=os.path.join(tmp, 'pwsh', 'profile.ps1')), \
+                    mock.patch.object(setup_wizard, 'rc_file', return_value=os.path.join(tmp, 'ps5.ps1')):
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
+                    winreg.SetValueEx(k, "AutoRun", 0, winreg.REG_SZ, "cls")
+                lines = ["function global:claude { & 'C:\\a\\agentbridge.exe' claude @args }"]
+                setup_wizard.install_aliases(lines, os.path.join(tmp, 'ps5.ps1'))
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                    self.assertEqual(winreg.QueryValueEx(k, "AutoRun")[0], f'cls & doskey /macrofile="{tmp}\\cmd-aliases.doskey"')
+                with open(os.path.join(tmp, 'cmd-aliases.doskey')) as f:
+                    self.assertIn('claude="C:\\a\\agentbridge.exe" claude $*', f.read())
+                with open(os.path.join(tmp, 'pwsh', 'profile.ps1')) as f:
+                    self.assertIn('function global:claude', f.read())
+                self.assertTrue(setup_wizard.remove_aliases(os.path.join(tmp, 'ps5.ps1')))
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                    self.assertEqual(winreg.QueryValueEx(k, "AutoRun")[0], "cls")
+                self.assertFalse(os.path.exists(os.path.join(tmp, 'cmd-aliases.doskey')))
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+
     def test_token_clear_names_the_right_store(self):
         import contextlib
         import io

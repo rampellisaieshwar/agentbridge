@@ -381,7 +381,7 @@ check("/list leaves watch mode quiet", say_and_expect("/watching", "Watching not
 check("/watch wm", say_and_expect("/watch wm", "Watching wm"))
 stop_wm("LOUD-1"); check("watched session: reply sent", arrives("LOUD-1", 5))
 m = say_and_expect("/list", "x:wm")
-check("/list marks watched + offers Unwatch", m and re.search(r"wm: .*👁", m["text"]), m)
+check("/list marks watched + offers Unwatch", m and re.search(r"wm · .*👁", m["text"]), m)
 check("/unwatch wm", say_and_expect("/unwatch wm", "Stopped watching wm"))
 stop_wm("QUIET-2"); check("unwatched again: not sent", not arrives("QUIET-2"))
 turn("remote")
@@ -967,7 +967,9 @@ open(f"{OHIST}/{OID}.jsonl", "w").write(json.dumps(
     {"type": "user", "cwd": OTHER, "message": {"role": "user", "content": "planogram audit in other"}}) + "\n")
 lst = say_and_expect("/resume", r"Claude conversations in every folder \(5\)")
 check("/resume lists every folder's conversations, each with its folder",
-      lst and "📂 other" in lst["text"] and "📂 sub" in lst["text"] and "planogram audit in other" in lst["text"], lst)
+      lst and "planogram audit in other\n" in lst["text"] and f" · {OTHER}" in lst["text"]
+      and f" · {os.path.realpath(PROJ)}/sub" in lst["text"], lst)
+check("... and each button names its folder", lst and "other · planogram audit" in json.dumps(lst, ensure_ascii=False), lst)
 check("/resume has no Back or This-folder button (no folder was picked)",
       lst and ":back" not in json.dumps(lst) and ":here" not in json.dumps(lst), lst)
 check("/resume codex|agy accepted, junk refused", say_and_expect("/resume nonsense", "Use /resume, /resume codex"))
@@ -981,6 +983,15 @@ if hp:
           and subprocess.run(["tmux", "has-session", "-t", "=ab-other"], env=ENV, capture_output=True).returncode == 0, args)
     if trust:
         tap("k:other"); time.sleep(1.5)
+    # The real agent's SessionStart hook names its conversation; the fake one doesn't, so say it here.
+    httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": open(RUN + "/hook_token").read().strip()},
+               timeout=10, json={"session": "proj-one", "event": "SessionStart", "payload": {"session_id": OID}})
+    time.sleep(1)
+    ls = say_and_expect("/list", "planogram audit in other")
+    check("/list shows the conversation's name, the short name and folder under it",
+          ls and re.search(r"planogram audit in other\n +proj-one · claude · .*📂 proj one", ls["text"]), ls)
+    check("... and its Use button names the conversation (it still uses the short name)",
+          ls and ("u:proj-one" not in json.dumps(ls) or "Use planogram audit" in json.dumps(ls, ensure_ascii=False)), ls)
 lst = say_and_expect(f"/new {PROJ}/sub claude resume", r"conversations here \(4\)")
 ap = re.search(r"f:([0-9a-f]{4}):all", json.dumps(lst or {}))
 check("a folder's list offers 🌐 All folders", ap, lst)
@@ -1009,7 +1020,7 @@ if alive("proj-one"):
     check("/exit alone asks about the active session", z, m)
     if z:
         k = len(sent("editMessageText")); tap(f"z:{z[1]}:e", message_id=91)
-        check("End tap: session closed", expect("Ended proj-one", "editMessageText", k) and not alive("proj-one"))
+        check("End tap: session closed, naming its agent", expect(r"Ended proj-one \(claude\)", "editMessageText", k) and not alive("proj-one"))
         check("no active session after ending it", say_and_expect("/status", r"No active session|No session"))
 check("/end of a missing session", say_and_expect("/end nosuch", "No session nosuch"))
 subprocess.run(["tmux", "kill-session", "-t", "=ab-proj-one"], capture_output=True, env=ENV)
@@ -1023,7 +1034,7 @@ hook_as("shut", "SessionStart", {"session_id": CLOSED_CONV, "source": "startup"}
 n = len(sent())
 hook_as("shut", "TerminalClosed", {"agent": "claude", "folder": SHUT_DIR})
 time.sleep(0.5); subprocess.run(["tmux", "kill-session", "-t", "=ab-shut"], env=ENV)  # what agb does next
-m = expect(r"▸ shut</b>\s+Ended: its terminal at the .* was closed", start=n, secs=10)
+m = expect(r"▸ shut</b>\s+(Claude|Codex|Antigravity|session) ended.*: its terminal at the .* was closed", start=n, secs=10)
 check("phone told the session ended because its terminal closed, with ↩ Resume in its folder",
       m and "rs:" in json.dumps(m.get("reply_markup")) and os.path.basename(SHUT_DIR) in json.dumps(m.get("reply_markup"), ensure_ascii=False),
       m or [b.get("text") for b in sent()[n:]])

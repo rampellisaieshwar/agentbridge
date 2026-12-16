@@ -67,6 +67,10 @@ for label, prompt in (("❯ (normal)", "❯ "), ("> + no-break space (Windows ba
     check(f"Claude input box found with {label}",
           screen_state(shown, "claude", recognize_welcome=True) == "idle" and screen_input_lines(shown, "claude") == 1,
           (screen_state(shown, "claude", recognize_welcome=True), shown))
+from agentbridge.drivers import tmux as tmuxdrv
+check("tmux: npm Claude's claude.exe (macOS/Linux) counts as claude, not a shell",
+      [tmuxdrv.process_name(c) for c in ("claude.exe\n", "claude", "Claude.EXE", "/x/bin/codex.exe", "zsh")]
+      == ["claude", "claude", "Claude", "codex", "zsh"])
 
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)

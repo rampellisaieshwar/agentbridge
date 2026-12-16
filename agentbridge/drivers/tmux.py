@@ -108,6 +108,13 @@ def input_lines(name, lines=None, agent_name=None):
     return _input_box(lines, AGENTS[agent_name]["prompt_char"])
 
 
+def process_name(command):
+    """tmux's pane_current_command as an agent name: Claude's npm package ships its program as
+    bin/claude.exe even on macOS/Linux, so tmux says "claude.exe" there."""
+    command = os.path.basename(command.strip())
+    return command[:-4] if command.lower().endswith(".exe") else command
+
+
 def state(name):
     """gone, shell, busy, prompt, idle or unknown. Only idle may receive text."""
     if not alive(name):
@@ -115,7 +122,7 @@ def state(name):
     spec_name = agent(name)
     spec = AGENTS[spec_name]
     command = tmux("display-message", "-p", "-t", pane(name), "#{pane_current_command}").stdout
-    if command.strip() not in spec["process"]:
+    if process_name(command) not in spec["process"]:
         return "shell"
     return screen_state(_lines(capture(name)), spec_name)
 

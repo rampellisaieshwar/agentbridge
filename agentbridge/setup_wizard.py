@@ -201,6 +201,13 @@ def rc_file():
     return os.path.expanduser("~/.bashrc" if shell == "bash" else "~/.zshrc")
 
 
+def reload_hint(rc):
+    """A shell reads its profile only when it starts: tabs already open need a new tab or a reload."""
+    if sys.platform == "win32":
+        return ("open a new terminal tab (PowerShell or Command Prompt), or in an open PowerShell run:  . $PROFILE")
+    return f"open a new terminal tab, or in an open one run:  source {rc.replace(os.path.expanduser('~'), '~', 1)}"
+
+
 def alias_lines(cli, agents):
     if sys.platform == "win32":
         exe = cli.launcher("agentbridge").replace("'", "''")
@@ -217,7 +224,10 @@ def install_aliases(lines, rc):
     else:
         text = ""
     if sys.platform == "win32":
-        return _install_profile(lines, rc, text)
+        result = _install_profile(lines, rc, text)
+        if os.name == "nt":
+            other_windows_shells(lines)
+        return result
     if all(line in text.splitlines() for line in lines):
         return "already there"
     if text:
@@ -264,7 +274,118 @@ def _install_profile(lines, rc, text):
     return "added"
 
 
+# ---- Windows: the same aliases for PowerShell 7 and Command Prompt ------------------------
+# rc_file() is Windows PowerShell's profile. PowerShell 7 (pwsh) has its own profile file, and
+# Command Prompt has none: there a doskey macro file, loaded by cmd's AutoRun (current user).
+CMD_KEY = r"Software\Microsoft\Command Processor"
+FUNCTION_RE = re.compile(r"function global:(\w+) \{ & '(.*)' \w+ @args \}$")
+
+
+def pwsh_profile():
+    """PowerShell 7's profile, or None when pwsh isn't installed."""
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        return None
+    try:
+        result = subprocess.run([pwsh, "-NoProfile", "-Command", "$PROFILE.CurrentUserCurrentHost"],
+                                capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def cmd_macro_file():
+    return os.path.join(config.HOME, "cmd-aliases.doskey")
+
+
+def cmd_macros(lines):
+    """doskey lines for the PowerShell function lines: claude="C:\...\agentbridge.exe" claude $*"""
+    out = []
+    for line in lines:
+        m = FUNCTION_RE.match(line)
+        if m:
+            out.append(f'{m[1]}="{m[2].replace(chr(39) * 2, chr(39))}" {m[1]} $*')
+    return out
+
+
+def autorun_with(current, ours):
+    """cmd's AutoRun value with our doskey command added once, keeping what was there."""
+    if ours in (current or ""):
+        return current
+    return f"{current} & {ours}" if (current or "").strip() else ours
+
+
+def autorun_without(current, ours):
+    parts = [p.strip() for p in (current or "").split(" & ") if p.strip() and p.strip() != ours]
+    return " & ".join(parts)
+
+
+def _autorun_command():
+    return f'doskey /macrofile="{cmd_macro_file()}"'
+
+
+def _set_autorun(change):
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, CMD_KEY, 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+        try:
+            current, kind = winreg.QueryValueEx(key, "AutoRun")
+        except FileNotFoundError:
+            current, kind = "", winreg.REG_SZ
+        new = change(current)
+        if new == current:
+            return
+        if new:
+            winreg.SetValueEx(key, "AutoRun", 0, kind if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) else winreg.REG_SZ, new)
+        else:
+            winreg.DeleteValue(key, "AutoRun")
+
+
+def other_windows_shells(lines):
+    """Give PowerShell 7 and Command Prompt the aliases too. Never fails setup."""
+    try:
+        profile = pwsh_profile()
+        if profile and os.path.normcase(profile) != os.path.normcase(rc_file()):
+            with open(profile, encoding="utf-8") if os.path.exists(profile) else open(os.devnull) as f:
+                _install_profile(lines, profile, f.read())
+    except OSError:
+        pass
+    try:
+        path = cmd_macro_file()
+        old = open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else []
+        names = {line.split("=", 1)[0] for line in cmd_macros(lines)}
+        keep = [line for line in old if line.split("=", 1)[0] not in names]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(keep + cmd_macros(lines)) + "\n")
+        _set_autorun(lambda current: autorun_with(current, _autorun_command()))
+    except (OSError, ImportError):
+        pass
+
+
+def remove_other_windows_shells():
+    removed = False
+    try:
+        profile = pwsh_profile()
+        if profile and os.path.normcase(profile) != os.path.normcase(rc_file()):
+            removed = _remove_profile_block(profile) or removed
+    except OSError:
+        pass
+    try:
+        if os.path.exists(cmd_macro_file()):
+            os.remove(cmd_macro_file())
+            removed = True
+        _set_autorun(lambda current: autorun_without(current, _autorun_command()))
+    except (OSError, ImportError):
+        pass
+    return removed
+
+
 def remove_aliases(rc):
+    removed = remove_other_windows_shells() if os.name == "nt" else False
+    return _remove_profile_block(rc) or removed
+
+
+def _remove_profile_block(rc):
     if not os.path.exists(rc):
         return False
     with open(rc, encoding="utf-8") as f:
@@ -287,7 +408,7 @@ def setup_options(cli, agents):
         f"     This adds to {rc}:\n" + "\n".join("         " + line for line in lines))
     if ask("Add these lines?"):
         choices["aliases"] = install_aliases(lines, rc)
-        say(f"     ✓ {choices['aliases']}. Open a new terminal tab for it to take effect.")
+        say(f"     ✓ {choices['aliases']}. {reload_hint(rc)}")
     if "agy" in agents:
         say("     agy needs a small plugin to be bridged (it does nothing in other agy sessions or the IDE).")
         if ask("Bridge agy too?", default=False):
@@ -333,8 +454,10 @@ def run(cli):
     bridged = [a for a in agents if a != "agy" or "agy" in choices]
     start = ("start an agent as usual (" + " / ".join(bridged) + ")" if "aliases" in choices else
              "start an agent bridged with " + " / ".join("agb " + a for a in bridged))
+    reload = ("" if "aliases" not in choices else
+              "    Terminals that were already open (also VS Code's) don't have it yet: " + reload_hint(rc_file()) + "\n")
     say("\nDone. Next:\n"
-        f"  • Open a new terminal tab and {start}.\n"
+        f"  • Open a new terminal tab and {start}.\n" + reload +
         "  • On the phone: /list, /watch <name>, or just reply to a message.\n"
         "  • agb status   shows everything;   agb off / agb on   switches the bridge.")
     return 0

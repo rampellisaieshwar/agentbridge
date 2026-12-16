@@ -112,6 +112,7 @@ pub fn attach(name: &str) -> Result<()> {
     let mut expected: Option<Status> = None;
     let mut detached = false;
     let mut buttons = Buttons::default();
+    let mut last_mouse: Option<crossterm::event::MouseEvent> = None;
     loop {
         if !connected.load(Ordering::SeqCst) {
             break;
@@ -148,18 +149,55 @@ pub fn attach(name: &str) -> Result<()> {
                 }
             }
         }
-        if !event::poll(Duration::from_millis(100))? {
-            continue;
+        // A button let go outside the window never reaches the console: it keeps saying "held"
+        // and the selection follows the mouse until the next click. Ask Windows itself.
+        let selecting = buttons.held == Some(MouseButton::Left)
+            || bar
+                .as_ref()
+                .is_some_and(|bar| bar.lock().unwrap().selecting());
+        let mut events = vec![];
+        if selecting && left_button_down() == Some(false) {
+            if let Some(last) = last_mouse {
+                events.push(Event::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    ..last
+                }));
+            }
         }
-        // Read everything already waiting: a paste arrives as a burst of key events.
-        let mut events = vec![event::read()?];
-        while events.len() < 100_000 && event::poll(Duration::from_millis(0))? {
+        if events.is_empty() {
+            if !event::poll(Duration::from_millis(100))? {
+                continue;
+            }
+            events.push(event::read()?);
+        }
+        // Read everything already waiting: a paste arrives as a burst of key events, sometimes
+        // in pieces a few ms apart, so after a key wait a little for the rest (else a piece
+        // ending in Enter would submit on its own).
+        loop {
+            let after_key = matches!(events.last(), Some(Event::Key(_)));
+            let wait = Duration::from_millis(if after_key { 25 } else { 0 });
+            if events.len() >= 100_000 || !event::poll(wait)? {
+                break;
+            }
             events.push(event::read()?);
         }
         let mut bytes = String::new();
         let mut keys = 0;
         let mut detach = false;
         for ev in events {
+            let ev = match ev {
+                Event::Mouse(mut m) => {
+                    // the console still says "dragging" after a release it never reported
+                    if m.kind == MouseEventKind::Drag(MouseButton::Left)
+                        && left_button_down() == Some(false)
+                    {
+                        m.kind = MouseEventKind::Up(MouseButton::Left);
+                    }
+                    last_mouse = Some(m);
+                    Event::Mouse(m)
+                }
+                other => other,
+            };
             match ev {
                 Event::Resize(cols, rows) => {
                     if let Some(bar) = &bar {
@@ -445,6 +483,29 @@ fn select(bar: &mut Bar, m: crossterm::event::MouseEvent, on_bar: bool) -> Resul
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Whether the left mouse button is physically down now, asked of Windows itself (the console
+/// misses a release made outside the window). None: can't tell (not Windows).
+#[cfg(windows)]
+fn left_button_down() -> Option<bool> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    // SAFETY: plain queries without pointers. With swapped buttons (left-handed mouse) the
+    // primary button is the physical right one.
+    let primary = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    Some(unsafe { GetAsyncKeyState(i32::from(primary)) } as u16 & 0x8000 != 0)
+}
+
+#[cfg(not(windows))]
+fn left_button_down() -> Option<bool> {
+    None
 }
 
 /// What the agent has been told about the mouse buttons. A release the agent never gets leaves

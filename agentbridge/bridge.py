@@ -670,6 +670,24 @@ async def show_conversation_name(session, conversation=None):
         await asyncio.to_thread(tmuxctl.set_conv_name, session, title)
 
 
+def session_title(session):
+    """The conversation's name of a session (/rename, else its own title), "" before the first turn."""
+    if CONV_NAMES.get(session):
+        return CONV_NAMES[session]
+    conversation = kv_get(f"conv:{session}")
+    if not conversation:
+        return ""
+    from . import history
+    try:
+        title = " ".join(history.title_of(tmuxctl.agent(session), str(conversation), tmuxctl.folder(session)).split())
+    except Exception:
+        log.exception("reading the conversation name of %s failed", session)
+        return ""
+    if title:
+        CONV_NAMES[session] = title if len(title) <= 40 else title[:39].rstrip() + "…"
+    return CONV_NAMES.get(session, "")
+
+
 @hook_app.get("/health")
 async def health(request: Request):
     """For `agb doctor`: which copy of AgentBridge is running, and which sessions the phone sees."""
@@ -1087,7 +1105,10 @@ async def terminal_closed(session, payload, conversation):
     finish_working(session)
     agent, folder = payload.get("agent") or "", payload.get("folder") or ""
     log.info("session %s ended: its terminal was closed", session)
-    text = f"[{session}] Ended: its terminal at the {MACHINE} was closed."
+    title = CONV_NAMES.get(session)
+    who = AGENT_NAMES[agent].split()[0] if agent in AGENT_NAMES else "session"
+    text = (f"[{session}] {who} ended" + (f" (“{title}”)" if title else "")
+            + f": its terminal at the {MACHINE} was closed.")
     if agent not in AGENT_NAMES or not folder:
         return note(text)
     for old in [k for k, v in CLOSED.items() if time.time() - v["t"] > CLOSED_TTL]:
@@ -1125,6 +1146,7 @@ async def end_tap(token, choice):
         return f"Kept {name}."
     if name not in tmuxctl.shared_names():
         return f"{name} is already gone."
+    agent_was = tmuxctl.agent(name)
     try:
         await asyncio.to_thread(tmuxctl.kill, name)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1134,7 +1156,7 @@ async def end_tap(token, choice):
     if kv_get("active") == name:
         kv_set("active", "")
     log.info("session %s ended from the phone", name)
-    return f"Ended {name}."
+    return f"Ended {name}" + (f" ({agent_was})." if agent_was else ".")
 
 
 # ---- /new: start a session from the phone -------------------------------------
@@ -1307,9 +1329,12 @@ def history_view(pid):
     lines = []
     for i, c in enumerate(convs[first:first + HPAGE], first):
         moon = "🌙 " if c.get("bg") else ""
-        where = f"📂 {folder_label(c['folder'])} · " if everywhere else ""
-        lines.append(f"{i + 1}. {moon}{where}{ago(c['when'])} · {history_one(c['title'], 90)}")
-        rows.append([{"text": f"{i + 1}. {moon}{history_one(c['title'], 34)}", "callback_data": f"f:{pid}:h{i}"}])
+        # Like Claude's own /resume: the name on top, then "when · full path" under it.
+        where = f" · {c['folder']}" if everywhere else ""
+        lines.append(f"{i + 1}. {moon}{history_one(c['title'], 90)}\n      {ago(c['when'])}{where}")
+        button = (f"{folder_label(c['folder'])} · {history_one(c['title'], 34)}" if everywhere
+                  else history_one(c['title'], 34))
+        rows.append([{"text": f"{i + 1}. {moon}{button}", "callback_data": f"f:{pid}:h{i}"}])
     nav = []
     if p["hpage"] > 0:
         nav.append({"text": "◀ Newer", "callback_data": f"f:{pid}:p{p['hpage'] - 1}"})
@@ -1329,9 +1354,9 @@ def history_view(pid):
             "conversation twice." if p["live"] else "")
     if everywhere:
         return (f"🌐 {label} conversations in every folder ({len(convs)}), newest first. "
-                f"Tap one to continue it in its own folder:\n\n" + "\n".join(lines), rows)
+                f"Tap one to continue it in its own folder:\n\n" + "\n\n".join(lines), rows)
     return (f"📂 {p['path']}\n↩ {label} conversations here ({len(convs)}), newest first. "
-            f"Tap one to continue it:\n\n" + "\n".join(lines) + live, rows)
+            f"Tap one to continue it:\n\n" + "\n\n".join(lines) + live, rows)
 
 
 def history_norm(path):
@@ -1899,11 +1924,15 @@ async def handle_text(text, target=None):
         live = tmuxctl.shared_names()
         active = kv_get("active")
         def tag(n):
-            a = tmuxctl.agent(n)
-            return "" if a == "claude" else f" [{a}]"
-        lines = [f"{'*' if n == active else '-'} {n}{tag(n)}: {tmuxctl.state(n)}, {tmuxctl.mode(n)}"
+            return f" · {tmuxctl.agent(n)}"  # claude, codex or agy: always said
+        # The conversation's name on top (like the bar's middle); under it the short name /use
+        # takes, the agent, state and folder.
+        lines = [f"{'*' if n == active else '-'} {session_title(n) or n}\n"
+                 f"    {n}{tag(n)} · {tmuxctl.state(n)}, {tmuxctl.mode(n)}"
+                 + (f" · 📂 {folder_label(tmuxctl.folder(n))}" if tmuxctl.folder(n) else "")
                  + (" 👁" if watching(n) else "") for n in live]
-        buttons = [([{"text": f"Use {n}", "callback_data": f"u:{n}"}] if n != active else []) +
+        buttons = [([{"text": f"Use {history_one(session_title(n), 30) or n}", "callback_data": f"u:{n}"}]
+                    if n != active else []) +
                    [{"text": ("🔕 Unwatch " if watching(n) else "👁 Watch ") + n,
                      "callback_data": ("x:" if watching(n) else "w:") + n}] for n in live]
         return say("\n".join(lines) or f"No sessions. Start one at the {MACHINE} with: agb new <name> <dir>",

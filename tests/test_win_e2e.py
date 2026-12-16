@@ -186,7 +186,7 @@ class BridgeE2E(unittest.TestCase):
         self.assertIsNone(terminal.new_session(name, str(project), agent_env, agent_argv(project, settings)))
         wait_for("idle prompt", lambda: terminal.state(name) == "idle")
         message("/list")
-        received(f"{name}: idle")
+        received(f"{name} · claude · idle")
         message(PHONE_TEXT)
         wait_for("agent echo", lambda: "RECEIVED " + PHONE_TEXT in terminal.capture(name))
 
