@@ -2720,6 +2720,10 @@ async def update_loop():
     await asyncio.sleep(UPDATE_FIRST)
     while True:
         try:
+            purge_history()
+        except sqlite3.Error:
+            log.exception("deleting old history failed")
+        try:
             await check_for_update()
         except Exception:
             log.exception("update check failed")
@@ -3473,6 +3477,22 @@ async def webhook(request: Request):
 
 # ---- startup ----------------------------------------------------------------
 
+KEEP_HISTORY = 7 * 86400  # what was sent to the phone is not kept on disk longer than this
+
+
+def purge_history():
+    """Delete old message text from the database: sent (or failed) messages, hook events, approval
+    cards. Queued messages stay whatever their age. Called at start-up and once a day."""
+    cutoff = time.time() - KEEP_HISTORY
+    DB.execute("delete from outbox where status != 'queued' and coalesce(created, 0) < ?", (cutoff,))
+    DB.execute("delete from events where t < ?", (cutoff,))
+    DB.execute("delete from pages where t < ?", (cutoff,))
+    DB.execute("delete from seen_msg_ids where t < ?", (cutoff,))
+    old = "select id from approvals where status != 'pending' and coalesce(created, 0) < ?"
+    DB.execute(f"delete from cards where approval in ({old})", (cutoff,))
+    DB.execute(f"delete from approvals where id in ({old})", (cutoff,))
+
+
 def setup():
     global DB, HOOK_TOKEN
     os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
@@ -3486,6 +3506,7 @@ def setup():
     DB = sqlite3.connect(DB_PATH, isolation_level=None)
     DB.row_factory = sqlite3.Row
     DB.execute("pragma journal_mode=wal")
+    DB.execute("pragma secure_delete=on")  # deleted rows are overwritten, not just unlinked
     DB.executescript(SCHEMA)
     have = [r["name"] for r in DB.execute("pragma table_info(outbox)")]
     for column in ("buttons", "fmt", "kind", "filename", "caption", "card", "meta"):
@@ -3493,7 +3514,7 @@ def setup():
             DB.execute(f"alter table outbox add column {column} text")
     # A hook waiting on an old process lost its connection, so its prompt is back at the terminal.
     DB.execute("update approvals set status='orphaned' where status='pending'")
-    DB.execute("delete from seen_msg_ids where t < ?", (time.time() - 7 * 86400,))
+    purge_history()
     for folder, _, files in os.walk(os.path.join(RUN_DIR, "inbox")):
         for name in files:  # files from the phone are kept for a week
             path = os.path.join(folder, name)

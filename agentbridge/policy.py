@@ -174,19 +174,30 @@ def check(tool, tool_input, project, scratch=""):
 # started. The bridge leaves a marker just before it types a phone message; the agent's
 # prompt hook turns that into the turn's origin. Unknown origin counts as the phone.
 REMOTE_WINDOW = 120  # seconds between the bridge typing a message and the agent's prompt hook
+REMOTE_MAX_AGE = 12 * 3600  # a phone message can wait in a busy agent's queue; after this the marker is dropped
 
 
 def _safe(session):
     return re.sub(r"[^A-Za-z0-9_-]", "_", session)
 
 
+def _set_turn(run_dir, session, remote):
+    path = os.path.join(run_dir, "turns", _safe(session))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "w") as f:
+        f.write("remote" if remote else "local")
+
+
 def mark_remote(run_dir, session, text):
-    """Bridge: about to type `text` (from the phone) into `session`."""
+    """Bridge: about to type `text` (from the phone) into `session`.
+    The turn counts as the phone's from this moment: a busy agent can take the message into the
+    turn it is already running, with no prompt hook, so waiting for that hook would be too late."""
     import json, time
     path = os.path.join(run_dir, "remote", _safe(session))
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     with open(path, "w") as f:
         json.dump({"t": time.time(), "text": " ".join((text or "").split())}, f)
+    _set_turn(run_dir, session, True)
 
 
 def _pending(run_dir, session):
@@ -198,29 +209,41 @@ def _pending(run_dir, session):
         return None
 
 
-def note_prompt(run_dir, session):
-    """Prompt hook (claude, codex): record whether this turn came from the phone."""
+def note_prompt(run_dir, session, prompt=None):
+    """Prompt hook (claude, codex): record whether this turn came from the phone.
+    `prompt` is the text the agent is starting on. A phone message typed while the agent was busy
+    is picked up whenever the agent gets to it, so it is recognised by its text, not by how long
+    ago it was typed. Without the text, a waiting phone message always counts (stricter)."""
     import time
     pending = _pending(run_dir, session)
-    remote = bool(pending) and time.time() - pending.get("t", 0) < REMOTE_WINDOW
-    if pending:
+    age = time.time() - pending.get("t", 0) if pending else 0
+    if pending and age > REMOTE_MAX_AGE:
+        pending, used = None, True  # forgotten leftovers must not taint a prompt typed days later
+    elif not pending:
+        used = False
+    else:
+        sent = pending.get("text") or ""
+        if not isinstance(prompt, str) or not sent:
+            remote = age < REMOTE_WINDOW if isinstance(prompt, str) else True
+        else:
+            remote = sent in " ".join(prompt.split()) or age < REMOTE_WINDOW
+        # Not this prompt and typed long ago: the phone message is still waiting in the queue.
+        used = remote
+        if not remote:
+            pending = None
+    if used:
         try:
             os.remove(os.path.join(run_dir, "remote", _safe(session)))
         except OSError:
             pass
-    path = os.path.join(run_dir, "turns", _safe(session))
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    with open(path, "w") as f:
-        f.write("remote" if remote else "local")
+    remote = bool(pending)
+    _set_turn(run_dir, session, remote)
     return remote
 
 
 def remember_turn(run_dir, session, remote):
     """agy's tool hook: record where the current turn came from (claude/codex: note_prompt)."""
-    path = os.path.join(run_dir, "turns", _safe(session))
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    with open(path, "w") as f:
-        f.write("remote" if remote else "local")
+    _set_turn(run_dir, session, remote)
 
 
 def turn_is_remote(run_dir, session, last_user_input=None):

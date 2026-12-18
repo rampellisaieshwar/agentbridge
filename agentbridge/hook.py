@@ -222,7 +222,7 @@ def main():
     if event == "UserPromptSubmit":
         try:
             from agentbridge import policy
-            policy.note_prompt(run_dir(), session)
+            policy.note_prompt(run_dir(), session, payload.get("prompt"))
         except Exception:
             pass  # no record = treated as a phone turn: stricter, never looser
     try:

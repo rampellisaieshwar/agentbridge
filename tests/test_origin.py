@@ -48,6 +48,34 @@ hook(PROMPT)
 check("stale phone marker (10 min old) does not taint a Mac prompt", hook(RM) == "")
 check("sessions are independent", denied(hook(RM, session="other")))
 
+print("--- a phone message that waited in a busy agent's queue")
+def age_marker(session, seconds):
+    m = os.path.join(RUN, "remote", session); d = json.load(open(m)); d["t"] -= seconds; json.dump(d, open(m, "w"))
+LATE = {"hook_event_name": "UserPromptSubmit", "prompt": "push  the repo\nnow"}
+hook(PROMPT, session="q1")  # a turn typed at the Mac is running
+check("queue: the Mac turn is local", hook(RM, session="q1") == "")
+policy.mark_remote(RUN, "q1", "push the repo now")
+check("queue: from the moment the phone message is typed, the running turn is the phone's",
+      denied(hook(PUSH, session="q1")))
+age_marker("q1", 900); hook(LATE, session="q1")  # the agent gets to it 15 minutes later
+check("queue: picked up 15 min later -> still the phone's turn, git push blocked", denied(hook(PUSH, session="q1")))
+check("queue: its marker is used up, the next Mac prompt is local", (hook(PROMPT, session="q1"), hook(RM, session="q1"))[1] == "")
+policy.mark_remote(RUN, "q1", "push the repo now"); age_marker("q1", 900)
+hook(PROMPT, session="q1")  # the person types something else at the Mac first
+check("queue: a different prompt typed at the Mac meanwhile is local", hook(RM, session="q1") == "")
+hook(LATE, session="q1")
+check("queue: the waiting phone message is still recognised after it", denied(hook(PUSH, session="q1")))
+policy.mark_remote(RUN, "q1", "push the repo now"); age_marker("q1", 900)
+hook({"hook_event_name": "UserPromptSubmit", "prompt": "fix the test\npush the repo now"}, session="q1")
+check("queue: phone message joined with another prompt -> the phone's turn", denied(hook(PUSH, session="q1")))
+policy.mark_remote(RUN, "q1", "push the repo now"); age_marker("q1", 900)
+hook({"hook_event_name": "UserPromptSubmit"}, session="q1")
+check("queue: prompt hook without the text + a waiting phone message -> the phone's turn", denied(hook(PUSH, session="q1")))
+policy.mark_remote(RUN, "q1", "do it"); age_marker("q1", 13 * 3600)
+hook(PROMPT, session="q1")
+check("queue: a marker left over for 13 hours is dropped, the same words typed at the Mac are local",
+      hook(RM, session="q1") == "" and not os.path.exists(os.path.join(RUN, "remote", "q1")))
+
 print("--- agy (no prompt hook: uses the prompt carried by each tool call)")
 def agy(cmd, last):
     return hook({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
