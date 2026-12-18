@@ -20,6 +20,7 @@
   agb service uninstall
   agb service status
   agb doctor             check the whole setup and say what to fix (safe to paste in a bug report)
+  agb fix-mouse          can't select text in a session? run this (macOS, Linux)
   agb update [--check]   update AgentBridge the way it was installed, then restart the bridge
   agb autoupdate on|off  let the bridge update itself while every session is idle (default: off)
   agb logs               follow the bridge log
@@ -1181,6 +1182,18 @@ def cmd_doctor(_):
         sys.exit(1)
 
 
+def cmd_fix_mouse(_):
+    """agb fix-mouse: selecting text stopped working in a session's terminal."""
+    if os.name == "nt":
+        sys.exit("fix-mouse is for macOS and Linux (tmux sessions).")
+    from .drivers import tmux as driver
+    done = driver.reset_mouse()
+    if not done:
+        print("No terminal is showing a bridged session right now, so there was nothing to fix.")
+    else:
+        print(f"Mouse reset in: {', '.join(done)}. Try selecting again.")
+
+
 def cmd_logs(_):
     os.execvp("tail", ["tail", "-n", "40", "-f", LOG])
 
@@ -1265,6 +1278,7 @@ def main():
     tok.add_argument("--clear", action="store_true")
     tok.set_defaults(fn=cmd_token)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)  # check the whole setup, say what to fix
+    sub.add_parser("fix-mouse").set_defaults(fn=cmd_fix_mouse)  # a terminal that stopped sending drags
     upd = sub.add_parser("update")  # update AgentBridge the way it was installed, restart the bridge
     upd.add_argument("--check", action="store_true", help="only say whether there is a newer version")
     upd.set_defaults(fn=cmd_update)

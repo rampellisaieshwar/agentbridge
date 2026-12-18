@@ -299,7 +299,7 @@ def cmd_macro_file():
 
 
 def cmd_macros(lines):
-    """doskey lines for the PowerShell function lines: claude="C:\...\agentbridge.exe" claude $*"""
+    """doskey lines for the PowerShell function lines: claude="<path of agentbridge.exe>" claude $*"""
     out = []
     for line in lines:
         m = FUNCTION_RE.match(line)

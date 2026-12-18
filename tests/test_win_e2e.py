@@ -68,6 +68,10 @@ class Bot(http.server.BaseHTTPRequestHandler):
                 mid = len(self.server.messages) + 1
                 self.server.messages.append(dict(body, message_id=mid))
             result = {"message_id": mid}
+        elif method == "createForumTopic":  # threads are on by default: answer as Telegram does
+            with self.server.lock:
+                self.server.threads += 1
+                result = {"message_thread_id": 1000 + self.server.threads, "name": body["name"]}
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps({"ok": True, "result": result}).encode())
@@ -101,6 +105,7 @@ class BridgeE2E(unittest.TestCase):
         self.addCleanup(bot.server_close)
         bot.updates = queue.Queue()
         bot.messages = []
+        bot.threads = 0
         bot.lock = threading.Lock()
         thread = threading.Thread(target=bot.serve_forever)
         thread.start()

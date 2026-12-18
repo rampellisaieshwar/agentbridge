@@ -14,6 +14,7 @@ ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")},
        "AB_TRANSPORT": "telegram", "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "",
        "AB_TG_BASE": f"http://127.0.0.1:{API}", "AB_TG_POLL": "1", "AB_TG_ERROR_WAIT": "1", "AB_TG_AUTH_WAIT": "2", "AB_HOOK_PORT": str(HOOK),
        "AB_WORK_TICK": "0.5", "AB_WORK_GRACE": "4",  # working indicator: fast for the test
+       "AB_TG_TOPICS_DEFAULT": "0", "AB_TG_NEWCHAT_QUIET": "1",  # threads are on by default; the tests turn them on where they mean to
        "AB_CLOSE_WAIT": "3",  # a closed terminal: how long the bridge waits for the session to end
        # updates: the fake API also plays PyPI; "updating" runs a script; the new version is a script too
        "AB_PYPI_URL": "http://127.0.0.1:18799/pypi/agentbridge-tg/json", "AB_UPDATE_FIRST": "1",
@@ -32,7 +33,9 @@ PY = ROOT + "/.venv/bin/python"
 
 LOCK = threading.Lock()
 UPDATES, CALLS, FAIL_NEXT, RESULTS = [], [], [], []
+FAIL_DELETE = []  # status codes for the next deleteMessage calls
 EDITED = {}
+DEAD_TOPICS = set()  # topics the fake Telegram says no longer exist
 DOWN, BADAUTH = [False], [False]
 PYPI = [__import__("agentbridge").__version__]  # what the fake PyPI says is the newest version
 FILES = {}
@@ -69,11 +72,20 @@ class Api(http.server.BaseHTTPRequestHandler):
         if method == "sendMessage" and FAIL_NEXT:
             code = FAIL_NEXT.pop(0)
             return self.reply(code, {"ok": False, "error_code": code, "parameters": {"retry_after": 1}})
+        if method == "deleteMessage" and FAIL_DELETE:
+            code = FAIL_DELETE.pop(0)
+            return self.reply(code, {"ok": False, "error_code": code, "description": "Bad Request: not now"})
         with LOCK:
             if method == "editMessageText" and EDITED.get(body.get("message_id")) == body.get("text"):
                 return self.reply(400, {"ok": False, "error_code": 400,
                                         "description": "Bad Request: message is not modified"})
             CALLS.append((method, body))
+            if method == "createForumTopic":
+                seq[0] += 1
+                return self.reply(200, {"ok": True, "result": {"message_thread_id": 9000 + len(CALLS), "name": body["name"]}})
+            if body.get("message_thread_id") in DEAD_TOPICS:
+                CALLS.pop()
+                return self.reply(400, {"ok": False, "error_code": 400, "description": "Bad Request: message thread not found"})
             if method == "editMessageText":
                 EDITED[body.get("message_id")] = body.get("text")
         self.reply(200, {"ok": True, "result": {"message_id": len(CALLS)}})
@@ -181,7 +193,15 @@ check("paired reply goes to my chat", (expect("Paired") or {}).get("chat_id") in
 print("--- commands")
 n = len(sent()); msg("/help", chat=STRANGER); time.sleep(1.5)
 check("other chat ignored after pairing", len(sent()) == n, sent()[n:])
-check("/help", say_and_expect("/help", "/list"))
+m = say_and_expect("/help", "/list")
+check("/help is short, with an All commands button", m and len(m["text"]) < 500 and "/unlock" not in m["text"]
+      and "help:all" in json.dumps(m.get("reply_markup")), m)
+n = len(sent()); tap("help:all")
+check("All commands shows the full list", expect("/unlock", start=n))
+check("/help all too", say_and_expect("/help all", "/watching"))
+cmds = sent("setMyCommands")[-1]["commands"]
+check("command menu has the everyday commands, topics included",
+      [c["command"] for c in cmds] == ["list", "new", "resume", "stop", "log", "topics", "help"], cmds)
 check("/list@BotName handled", say_and_expect("/list@MyBot", "No sessions"))
 check("stale message refused", say_and_expect("/help", "Ignored 1 message older than 5", age=900))
 n = len(sent())
@@ -199,12 +219,16 @@ res = []; th = threading.Thread(target=permission, args=(res, "touch a")); th.st
 m = expect(r"y:([0-9a-f]{4})")
 a = re.search(r"y:([0-9a-f]{4})", json.dumps(m or {}))
 check("approval has Allow/Deny buttons", a and "touch a" in m["text"], m)
+check("approval card: the command in monospace, green Allow, red Deny, no typing hint",
+      m and "<pre>touch a</pre>" in m["text"] and "Reply:" not in m["text"]
+      and [b.get("style") for b in m["reply_markup"]["inline_keyboard"][0]] == ["success", "danger"], m)
 if a:
     k = len(sent("answerCallbackQuery")); tap("y:" + a[1], who=STRANGER); time.sleep(1.5)
     check("stranger's tap refused", expect("Not allowed", "answerCallbackQuery", k) and th.is_alive())
     tap("y:" + a[1]); th.join(10)
     check("Allow tap allows", res == [{"decision": "allow"}], res)
-    check("message edited, buttons removed", expect(r"Allowed", "editMessageText"))
+    e = expect(r"touch a.*Allowed", "editMessageText")
+    check("the card itself says Allowed, buttons removed", e and "reply_markup" not in e, e)
     k = len(sent("answerCallbackQuery")); tap("y:" + a[1])
     check("second tap refused", expect("already allowed", "answerCallbackQuery", k))
 res = []; n = len(sent()); th = threading.Thread(target=permission, args=(res, "touch b")); th.start()
@@ -213,7 +237,7 @@ if a:
     tap("n:" + a[1]); th.join(10)
 check("Deny tap denies", res == [{"decision": "deny"}], res)
 res = []; n = len(sent()); th = threading.Thread(target=permission, args=(res, "touch c")); th.start()
-m = expect(r"y ([0-9a-f]{4})", start=n); a = re.search(r"y ([0-9a-f]{4})", json.dumps(m or {}))
+m = expect(r"y:([0-9a-f]{4})", start=n); a = re.search(r"y:([0-9a-f]{4})", json.dumps(m or {}))
 if a:
     msg("y " + a[1]); th.join(10)
 check("typed 'y id' still works", res == [{"decision": "allow"}], res)
@@ -271,8 +295,10 @@ httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeou
     "session": "x", "event": "PostToolUse", "payload": {"tool_name": "AskUserQuestion",
     "tool_input": {"questions": [COLOR], "answers": {"Which color?": "Red"}}}})
 th.join(10)
-check("answered at the Mac first -> phone told, no decision from phone",
-      res == [{"decision": None}] and expect("Question .* was answered at the (Mac|PC|computer)", start=n), res)
+e = expect(r"Which color.*Answered on the (Mac|PC|computer)", "editMessageText")
+check("answered at the Mac first -> the question itself says so, no decision from phone",
+      res == [{"decision": None}] and e and "reply_markup" not in e, (res, e))
+check("... and no second message about it", not any("answered at the" in b["text"] for b in sent()[n:]), sent()[n:])
 
 print("--- delivery failures")
 FAIL_NEXT.append(429)
@@ -286,17 +312,29 @@ def stop(text):
     httpx.post(f"http://127.0.0.1:{HOOK}/hook", headers={"X-AB-Hook": token}, timeout=10,
                json={"session": "x", "event": "Stop", "payload": {"last_assistant_message": text}})
 n = len(sent()); stop("**Fixed** the bug in `app.py`.")
-m = expect(r"Done:", start=n)
-check("short reply: one message, formatted", m and m.get("parse_mode") == "HTML" and "<b>Fixed</b>" in m["text"], m)
+m = expect(r"Fixed", start=n)
+check("short reply: one message, formatted, under a ✅ header", m and m.get("parse_mode") == "HTML"
+      and "<b>Fixed</b>" in m["text"] and m["text"].startswith("<b>✅ x</b>") and "reply_markup" not in m, m)
+mid_length = "First paragraph, the short answer. " * 8 + "\n\n" + "And then the details. " * 60
+n = len(sent()); stop(mid_length)
+m = expect("First paragraph", start=n)
+check("a longish reply: the tail is behind Show more", m and "<blockquote expandable>" in m["text"], m)
 long = "START-MARK\n\n" + "\n\n".join(f"Point {i}: " + "detail " * 100 for i in range(1, 13)) + "\n\nEND-MARK"
 n = len(sent()); stop(long); time.sleep(3)
-parts = [b["text"] for b in sent()[n:] if "▸ x</b>  Done" in b["text"]]
-check("long reply split into numbered parts", len(parts) >= 2 and "(1/" in parts[0], [p[:40] for p in parts])
-check("nothing cut: start and end both arrive", "START-MARK" in parts[0] and "END-MARK" in parts[-1])
-check("every part fits Telegram", all(len(p) <= 4096 for p in parts))
-check("every part has the bold ▸ x header", all(p.startswith("<b>▸ x</b>  Done") for p in parts))
-k = len(sent("sendDocument")); stop("\n\n".join("para " * 200 for _ in range(40))); time.sleep(3)
-check("huge reply sent as a file", len(sent("sendDocument")) > k and "x-reply-" in sent("sendDocument")[-1]["multipart"])
+got = [b for b in sent()[n:] if "✅ x" in b["text"]]
+check("long reply: ONE message with page buttons", len(got) == 1 and "START-MARK" in got[0]["text"]
+      and "1 / " in json.dumps(got[0].get("reply_markup")), [b["text"][:60] for b in got])
+pm = re.search(r"pg:([0-9a-f]{8}):1", json.dumps(got[0] if got else {}))
+total = int(re.search(r"1 / (\d+)", json.dumps(got[0]))[1]) if pm else 0
+k = len(sent("editMessageText")); tap(f"pg:{pm[1]}:{total - 1}", message_id=4242)
+e = expect("END-MARK", "editMessageText", k)
+check("▶ turns the same message to the last page: nothing cut", e and e["message_id"] == 4242
+      and e["text"].startswith("<b>✅ x</b>") and f"{total} / {total}" in json.dumps(e["reply_markup"]), e)
+check("every page fits Telegram", e and len(e["text"]) <= 4096 and len(got[0]["text"]) <= 4096)
+k = len(sent("answerCallbackQuery")); tap("pg:00000000:1")
+check("a page of a forgotten reply says so", expect("too old", "answerCallbackQuery", k))
+k = len(sent("sendDocument")); stop("\n\n".join("para " * 200 for _ in range(60))); time.sleep(3)
+check("huge reply sent as a file too", len(sent("sendDocument")) > k and "x-reply-" in sent("sendDocument")[-1]["multipart"])
 n = len(sent()); stop("FORCE400 **x**")
 m = expect("FORCE400", start=n)
 check("formatting refused -> plain text resend", m and "parse_mode" not in m, m)
@@ -341,8 +379,8 @@ def hook_as(session, event, payload):
 res = []; n = len(sent())
 th = threading.Thread(target=permission, args=(res, "touch p", "tgfake")); th.start()
 expect("touch p", start=n); private(True); th.join(10)
-check("pending approval closed when session made private",
-      res == [{"decision": None}] and expect("made private", start=n), res)
+check("pending approval closed when session made private, said on the card",
+      res == [{"decision": None}] and expect(r"touch p.*made private", "editMessageText"), res)
 n = len(sent())
 check("private session hidden from /list", say_and_expect("/list", "No sessions"))
 check("reply into a private session refused",
@@ -376,12 +414,31 @@ def arrives(marker, secs=2.5):
     return False
 turn("local")
 stop_wm("QUIET-1"); check("quiet by default: a Mac-started reply is not sent", not arrives("QUIET-1"))
-check("/list offers a Watch button", say_and_expect("/list", "w:wm"))
+check("/list has one button per session", say_and_expect("/list", "l:open:wm"))
+k = len(sent("editMessageText")); tap("l:open:wm", message_id=777)
+e = expect("l:watch:wm", "editMessageText", k)
+check("tapping it turns the same message into that session's controls", e and e["message_id"] == 777
+      and all(x in json.dumps(e) for x in ("l:use:wm", "l:log:wm", "l:end:wm", "l:all:-")), e)
+k = len(sent("editMessageText")); tap("l:use:wm", message_id=777)
+check("Use makes it the active session, in place", expect("Your messages go here", "editMessageText", k)
+      and say_and_expect("/status", r"▸ wm</b>"))
+k = len(sent("editMessageText")); tap("l:watch:wm", message_id=777)
+check("Watch from the panel", expect("Unwatch", "editMessageText", k))
+tap("l:watch:wm", message_id=777); time.sleep(1.5)
+n = len(sent()); tap("l:log:wm", message_id=777)
+m = expect("last 30 lines", start=n)
+check("Log from the panel, as a message of that session", m and m["text"].startswith("<b>▸ wm</b>"), m)
+n = len(sent()); tap("l:end:wm", message_id=777)
+check("End from the panel still asks first", expect(r"z:[0-9a-f]{4}:e", start=n))
+k = len(sent("editMessageText")); tap("l:all:-", message_id=777)
+check("◀ goes back to all sessions", expect("l:open:wm", "editMessageText", k))
+k = len(sent("answerCallbackQuery")); tap("l:open:nosuch", message_id=777)
+check("a session that is gone says so", expect("nosuch is gone", "answerCallbackQuery", k))
 check("/list leaves watch mode quiet", say_and_expect("/watching", "Watching nothing"))
 check("/watch wm", say_and_expect("/watch wm", "Watching wm"))
 stop_wm("LOUD-1"); check("watched session: reply sent", arrives("LOUD-1", 5))
-m = say_and_expect("/list", "x:wm")
-check("/list marks watched + offers Unwatch", m and re.search(r"wm · .*👁", m["text"]), m)
+m = say_and_expect("/list", "l:open:wm")
+check("/list marks watched", m and re.search(r"wm · .*👁", m["text"]), m)
 check("/unwatch wm", say_and_expect("/unwatch wm", "Stopped watching wm"))
 stop_wm("QUIET-2"); check("unwatched again: not sent", not arrives("QUIET-2"))
 turn("remote")
@@ -484,6 +541,13 @@ def photo(fid, caption=None, group=None, size=1000):
     if group: extra["media_group_id"] = group
     msg(None, **extra)
 claude_pane(); say_and_expect("/use img", "Active session: img")
+k = len(sent("editMessageText")); tap("l:open:img", message_id=778)
+e = expect("l:manual:img", "editMessageText", k)
+row = next((r for r in (e or {}).get("reply_markup", {}).get("inline_keyboard", []) if "l:auto:img" in json.dumps(r)), [])
+check("mode buttons: both shown, the tick on the mode Claude is in",
+      [b["text"] for b in row] == ["Auto", "✓ Manual (asks you first)"], e)
+k = len(sent("answerCallbackQuery")); tap("l:manual:img", message_id=778)
+check("tapping the mode it is already in changes nothing", expect("already in manual mode", "answerCallbackQuery", k) and typed(1) == "")
 n = len(sent()); photo("p1", caption="what is in this screenshot?")
 keys = typed()
 inbox = sorted(glob.glob(RUN + "/inbox/img/*p*")) if (glob := __import__("glob")) else []
@@ -654,6 +718,25 @@ with LOCK:
 pane_shows(BUSY)
 e = len(sent("editMessageText"))
 check("working line updates (dots + time) while busy", expect(r"Claude is working .*0:0", "editMessageText", e, secs=4))
+check("working message has a Stop button", expect(r"st:img", "editMessageText", e, secs=4))
+e2 = len(sent("editMessageText"))
+hook_as("img", "PostToolUse", {"tool_name": "Read", "tool_input": {"file_path": "/p/auth.py"}})
+hook_as("img", "PostToolUse", {"tool_name": "Bash", "tool_input": {"command": "pytest -q"}})
+check("finished steps are listed while it works", expect(r"✓ Read auth.py\\n✓ Ran pytest -q", "editMessageText", e2, secs=6),
+      sent("editMessageText")[e2:])
+import datetime
+LIVE_ID = "7c1d2e3f-1111-2222-3333-444455556666"
+os.makedirs(T + "/claude-home/projects/-live", exist_ok=True)
+with open(f"{T}/claude-home/projects/-live/{LIVE_ID}.jsonl", "w") as f:
+    f.write(json.dumps({"type": "assistant", "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "message": {"content": [{"type": "text", "text": "Found it: the timeout is hardcoded."}]}}) + "\n")
+e2 = len(sent("sendMessageDraft"))
+hook_as("img", "PostToolUse", {"session_id": LIVE_ID, "tool_name": "Grep", "tool_input": {"pattern": "timeout"}})
+dr = expect("Found it: the timeout is hardcoded", "sendMessageDraft", e2, secs=8)
+check("what the agent writes mid-turn is streamed as a draft", dr and dr.get("draft_id"), dr)
+k = len(sent("answerCallbackQuery")); pane_shows(BUSY); tap("st:img")
+check("Stop button presses Esc", expect("Stopped", "answerCallbackQuery", k) and "\x1b" in keys_now(), repr(keys_now()))
+pane_shows(BUSY)
 d = len(sent("deleteMessage"))
 hook_as("img", "Stop", {"last_assistant_message": "BUILD-EXPLAINED"})
 gone = expect(str(work_id), "deleteMessage", d, secs=4)
@@ -680,6 +763,69 @@ check("old edit ignored like an old message", typed(1) == "" and expect("older t
 claude_pane(CODEX_IDLE, "codex"); n = len(sent()); msg("codex task"); typed()
 check("Codex gets the working line too", expect("Codex is working", start=n))
 subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
+
+print("--- one topic per session")
+check("topics are off until asked for", say_and_expect("/topics", "Topics are off") and not sent("createForumTopic"))
+for nm in ("top-a",):
+    subprocess.run(["tmux", "new-session", "-d", "-s", "ab-" + nm, "sleep 300"], env=ENV)
+n = len(sent())
+check("/topics on", say_and_expect("/topics on", "Topics are on")
+      and [b for b in sent("setMySettings") if b.get("has_topics_enabled") is True]
+      and [b for b in sent("setMySettings") if b.get("allows_users_to_create_topics") is False])
+m = expect("Type here to talk to this session", start=n)
+check("a session that is already running gets its thread at once", m and m.get("message_thread_id")
+      and [b["name"] for b in sent("createForumTopic") if b["name"] != "➕ New chat"] == ["top-a"], m)
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-top-b", "sleep 300"], env=ENV)
+os.makedirs(RUN + "/turns", exist_ok=True)
+def stop_in(name, text):
+    open(RUN + "/turns/" + name, "w").write("remote"); hook_as(name, "Stop", {"last_assistant_message": text})
+n = len(sent()); stop_in("top-a", "TOPIC-REPLY-A")
+m = expect("TOPIC-REPLY-A", start=n)
+made = [b["name"] for b in sent("createForumTopic") if b["name"] != "➕ New chat"]
+check("a session's first message makes its topic and goes into it", m and m.get("message_thread_id") and made == ["top-a"], (m, made))
+thread_a = (m or {}).get("message_thread_id")
+n = len(sent()); stop_in("top-a", "TOPIC-REPLY-A2")
+m = expect("TOPIC-REPLY-A2", start=n)
+check("the next one reuses it", m and m.get("message_thread_id") == thread_a
+      and [b["name"] for b in sent("createForumTopic") if b["name"] != "➕ New chat"] == ["top-a"], m)
+n = len(sent()); stop_in("top-b", "TOPIC-REPLY-B")
+m = expect("TOPIC-REPLY-B", start=n)
+check("another session gets another topic", m and m.get("message_thread_id") not in (None, thread_a), m)
+res = []; n = len(sent()); th = threading.Thread(target=permission, args=(res, "touch topic", "top-a")); th.start()
+m = expect("touch topic", start=n)
+check("its approval is asked in its topic", m and m.get("message_thread_id") == thread_a, m)
+if m: tap("n:" + re.search(r"n:([0-9a-f]{4})", json.dumps(m))[1]); th.join(10)
+say_and_expect("/use top-b", "Active session: top-b")
+check("typing in a topic goes to that topic's session, whatever is active",
+      say_and_expect("hello", r"▸ top-a</b>  Claude is not running", message_thread_id=thread_a, is_topic_message=True))
+n = len(sent()); msg("/help")
+m = expect("Just type", start=n)
+check("messages about no session stay in the main chat", m and "message_thread_id" not in m, m)
+n = len(sent())
+msg(None, message_thread_id=thread_a, is_topic_message=True, forum_topic_created={"name": "top-a"})
+msg(None, message_thread_id=thread_a, is_topic_message=True, forum_topic_edited={"name": "top-a"})
+msg(None, pinned_message={"message_id": 1}); time.sleep(2)
+extra = [b for b in sent()[n:] if "pick one" not in b.get("text", "")]  # New chat re-posts itself; that is no answer
+check("Telegram's own thread and pin notices are not answered", not extra, extra)
+k = len(sent("deleteForumTopic"))
+check("a command that Telegram made a thread of still runs", say_and_expect("/help", "Just type", message_thread_id=55501, is_topic_message=True))
+d = expect("55501", "deleteForumTopic", k)
+check("... and that loose thread is removed", d and d["message_thread_id"] == 55501, sent("deleteForumTopic")[k:])
+k = len(sent("deleteForumTopic")); say_and_expect("/status", "top-a", message_thread_id=thread_a, is_topic_message=True); time.sleep(1)
+check("a command in a session's own thread never removes it", len(sent("deleteForumTopic")) == k, sent("deleteForumTopic")[k:])
+DEAD_TOPICS.add(thread_a)
+n = len(sent()); stop_in("top-a", "TOPIC-REPLY-A3")
+m = expect("TOPIC-REPLY-A3", start=n)
+check("a topic deleted in Telegram: the reply still arrives, in the main chat", m and "message_thread_id" not in m, m)
+n = len(sent()); stop_in("top-a", "TOPIC-REPLY-A4")
+m = expect("TOPIC-REPLY-A4", start=n)
+check("... and a new topic is made for the next one", m and m.get("message_thread_id") not in (None, thread_a), m)
+check("/topics off", say_and_expect("/topics off", "Topics are off"))
+n = len(sent()); stop_in("top-b", "TOPIC-REPLY-B2")
+m = expect("TOPIC-REPLY-B2", start=n)
+check("off again: everything in the main chat", m and "message_thread_id" not in m, m)
+for nm in ("top-a", "top-b"):
+    subprocess.run(["tmux", "kill-session", "-t", "=ab-" + nm], env=ENV, capture_output=True)
 
 print("--- one conversation open in two sessions")
 for nm in ("tw", "tw-2"):
@@ -732,27 +878,28 @@ def keys(secs=5):
 def appr_id(m): return re.search(r"y:([0-9a-f]{4})", json.dumps(m or {}))[1]
 
 n = len(sent()); agy_pane(agy_screen("rm -rf probe.txt"))
-m = expect(r"Allow command\?.*rm -rf probe\.txt", start=n, secs=10)
+m = expect(r"to run a command\?.*rm -rf probe\.txt", start=n, secs=10)
 check("agy prompt on screen -> Allow/Deny on the phone", m and "y:" in json.dumps(m.get("reply_markup")), m)
-time.sleep(2.5); check("same prompt is not sent twice", len([b for b in sent()[n:] if "Allow command" in b["text"]]) == 1)
+time.sleep(2.5); check("same prompt is not sent twice", len([b for b in sent()[n:] if "to run a command?" in b["text"]]) == 1)
 if m:
     tap("y:" + appr_id(m), text=m["text"])
     check("Allow presses Enter in agy", keys() == b"\r", keys(0.1))
 n = len(sent()); agy_pane(agy_screen("curl https://example.com"))
-m = expect(r"Allow command\?.*curl", start=n, secs=10)
+m = expect(r"to run a command\?.*curl", start=n, secs=10)
 if m:
     tap("n:" + appr_id(m), text=m["text"])
     check("Deny presses Esc in agy", keys() == b"\x1b", keys(0.1))
 n = len(sent()); agy_pane(agy_screen("echo answered-at-mac"))
-m = expect(r"Allow command\?.*answered-at-mac", start=n, secs=10)
+m = expect(r"to run a command\?.*answered-at-mac", start=n, secs=10)
+k = len(sent("editMessageText"))
 agy_pane("─" * 40 + "\n> Accept-edits mode: file edits auto-approved\n" + "─" * 40 + "\n? for shortcuts\n")
-check("prompt answered at the Mac -> phone told", expect(r"answered at the (Mac|PC|computer)", start=n, secs=8))
+check("prompt answered at the Mac -> its card says so", expect(r"answered-at-mac.*Answered on the (Mac|PC|computer)", "editMessageText", k, secs=8))
 if m:
     k = len(sent("answerCallbackQuery")); tap("y:" + appr_id(m), text=m["text"])
     check("late tap after the Mac answered: refused, no key", expect("already", "answerCallbackQuery", k) and keys(2) == b"")
 subprocess.run(["tmux", "set-option", "-t", "=ab-tgagy:", "@ab_private", "1"], env=ENV)
 n = len(sent()); agy_pane(agy_screen("echo private-one")); time.sleep(5)
-check("private agy session: no approval sent", not any("private-one" in b["text"] for b in sent()[n:]))
+check("private agy session: no approval sent", not any("private-one" in b["text"] for b in sent()[n:]), sent()[n:])
 subprocess.run(["tmux", "kill-session", "-t", "=ab-tgagy"], env=ENV, capture_output=True)
 
 print("--- recovery")
@@ -990,8 +1137,8 @@ if hp:
     ls = say_and_expect("/list", "planogram audit in other")
     check("/list shows the conversation's name, the short name and folder under it",
           ls and re.search(r"planogram audit in other\n +proj-one · claude · .*📂 proj one", ls["text"]), ls)
-    check("... and its Use button names the conversation (it still uses the short name)",
-          ls and ("u:proj-one" not in json.dumps(ls) or "Use planogram audit" in json.dumps(ls, ensure_ascii=False)), ls)
+    check("... and its button names the conversation (it still opens by the short name)",
+          ls and re.search(r'"text": "[^"]*planogram audit[^"]*", "callback_data": "l:open:', json.dumps(ls, ensure_ascii=False)), ls)
 lst = say_and_expect(f"/new {PROJ}/sub claude resume", r"conversations here \(4\)")
 ap = re.search(r"f:([0-9a-f]{4}):all", json.dumps(lst or {}))
 check("a folder's list offers 🌐 All folders", ap, lst)
@@ -1003,6 +1150,142 @@ if ap:
     k = len(sent("editMessageText")); tap(f"f:{ap[1]}:here", message_id=87)
     check("📂 This folder only switches back", expect(r"conversations here \(4\)", "editMessageText", k))
 shutil.rmtree(OHIST, ignore_errors=True)
+print("--- New Chat: a new thread becomes a session")
+def in_thread(text, thread): msg(text, message_thread_id=thread, is_topic_message=True)
+def tap_in(data, thread, message_id=1):
+    push({"callback_query": {"id": f"cb{seq[0]}", "from": {"id": ME}, "data": data,
+          "message": {"message_id": message_id, "message_thread_id": thread, "text": "x", "chat": {"id": ME}}}})
+m = say_and_expect("/topics", "Topics are off")
+check("/topics shows On and Off buttons, a tick on the current one", m and
+      [b["text"] for b in m["reply_markup"]["inline_keyboard"][0]] == ["On", "✓ Off"], m)
+n = len(sent()); tap("tp:on")
+check("the On button turns them on", expect("Topics are on", start=n)); time.sleep(2)
+NT = OUT + "/newthread"; os.makedirs(NT, exist_ok=True)
+n = len(sent()); in_thread("fix the login bug", 66601)
+m = expect("Where should this go", start=n)
+check("first message in a new thread: asked where it should go, inside that thread", m
+      and m.get("message_thread_id") == 66601 and "t:66601:new" in json.dumps(m) and "t:66601:resume" in json.dumps(m)
+      and "fix the login bug" in m["text"], m)
+k = len(sent("editMessageText")); tap_in("t:66601:new", 66601)
+check("New session opens the folder picker in place", expect("Use this folder", "editMessageText", k))
+k = len(sent("deleteForumTopic")); n = len(sent()); in_thread(f"/new {NT} claude", 66601)
+m = expect("Send your PIN", start=n)
+check("the PIN is asked inside the thread", m and m.get("message_thread_id") == 66601, m)
+check("... and the thread is not thrown away by the command", len(sent("deleteForumTopic")) == k)
+if os.path.exists(T + "/new-keys.txt"): os.remove(T + "/new-keys.txt")
+in_thread("4826", 66601)
+trust = expect("trust this folder", start=n, secs=15)
+check("the trust question is asked inside the thread too", trust and trust.get("message_thread_id") == 66601, trust)
+tap_in("e:newthread", 66601)
+t0 = time.time(); got = ""
+while time.time() - t0 < 25 and "fix the login bug" not in got:
+    time.sleep(0.3)
+    got = open(T + "/new-keys.txt", errors="replace").read() if os.path.exists(T + "/new-keys.txt") else ""
+check("once the agent is ready, that first message is its first task", "fix the login bug" in got, got)
+n = len(sent()); in_thread("/list", 66601)
+m = expect("l:open:newthread", start=n)
+check("/list typed in a session's thread is answered in that thread", m and m.get("message_thread_id") == 66601, m)
+open(RUN + "/turns/newthread", "w").write("remote"); n = len(sent())
+hook_as("newthread", "Stop", {"last_assistant_message": "THREAD-REPLY"})
+m = expect("THREAD-REPLY", start=n)
+check("a reply in a thread carries a Menu button", m and m.get("message_thread_id") == 66601
+      and "menu:-" in json.dumps(m.get("reply_markup")), m)
+n = len(sent()); tap_in("menu:-", 66601)
+m = expect("l:log:newthread", start=n)
+check("Menu opens that session's controls, in the thread", m and m.get("message_thread_id") == 66601
+      and "l:end:newthread" in json.dumps(m), m)
+check("the session took that thread: no second thread was made",
+      not [b for b in sent("createForumTopic") if "newthread" in b["name"]])
+check("... and the thread is named after the session", expect(r'"name": "newthread', "editMessageText", secs=0.1)
+      or expect("newthread", "editForumTopic", secs=8), sent("editForumTopic"))
+k = len(sent("deleteForumTopic")); in_thread("and also this", 66602)
+expect("and also this")
+if os.path.exists(T + "/new-keys.txt"): before = open(T + "/new-keys.txt", errors="replace").read()
+tap_in("t:66602:s:newthread", 66602)
+t0 = time.time(); got = ""
+while time.time() - t0 < 15 and "and also this" not in got:
+    time.sleep(0.3)
+    got = open(T + "/new-keys.txt", errors="replace").read() if os.path.exists(T + "/new-keys.txt") else ""
+check("Send to a running session: the message goes there", "and also this" in got, got)
+check("... and the extra thread is removed", expect("66602", "deleteForumTopic", k))
+k = len(sent("deleteForumTopic")); in_thread("never mind", 66603); expect("never mind")
+tap_in("t:66603:cancel", 66603)
+check("Cancel removes the thread", expect("66603", "deleteForumTopic", k))
+k = len(sent("answerCallbackQuery")); tap_in("t:66603:new", 66603)
+check("its old buttons say so", expect("out of date", "answerCallbackQuery", k))
+time.sleep(4)  # let any re-post of the New chat buttons settle
+def greetings():
+    return [b for b in sent() if "pick one" in b.get("text", "")]
+n = len(greetings()); k = len(sent("deleteMessage"))
+open(RUN + "/turns/newthread", "w").write("remote"); hook_as("newthread", "Stop", {"last_assistant_message": "BUMP-REPLY"})
+expect("BUMP-REPLY")
+t0 = time.time()
+while time.time() - t0 < 12 and len(greetings()) == n: time.sleep(0.3)
+check("after a session posts in its thread, New chat is posted again so it stays on top",
+      len(greetings()) == n + 1 and greetings()[-1].get("disable_notification") is True, greetings()[n:])
+check("... and the previous buttons are removed", expect(".", "deleteMessage", k))
+time.sleep(4)
+check("... once, not in a loop", len(greetings()) == n + 1, greetings()[n:])
+n = len(sent()); msg(f"/new {NT} claude"); expect("Send your PIN", start=n)
+FAIL_DELETE[:] = [400, 400]; k = len(sent("deleteMessage")); n = len(sent()); msg("0000")
+check("a PIN message Telegram refuses to delete is tried again until it is gone", expect(".", "deleteMessage", k, secs=12)
+      and not FAIL_DELETE and not expect("could not delete your PIN", start=n, secs=1))
+n = len(sent()); msg(f"/new {NT} claude"); expect("Send your PIN", start=n)
+FAIL_DELETE[:] = [400, 400, 400]; n = len(sent()); msg("0000")
+check("if it can never be deleted, the person is told to delete it", expect("could not delete your PIN message.*not now", start=n, secs=15))
+_db = _sql.connect(T + "/tg.db"); _db.execute("delete from kv where k in ('pin_paused_until','pin_fails','pin_disabled')"); _db.commit(); _db.close()
+def new_chat_id(not_this=None, secs=10):
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        d = _sql.connect(T + "/tg.db"); row = d.execute("select v from kv where k='newchat_thread'").fetchone(); d.close()
+        if row and row[0] and int(row[0]) != not_this: return int(row[0])
+        time.sleep(0.3)
+nc = new_chat_id()
+check("an empty ➕ New chat thread is waiting", nc and [b for b in sent("createForumTopic") if b["name"] == "➕ New chat"])
+t0 = time.time(); g = None
+while time.time() - t0 < 10 and not g:
+    g = next((b for b in sent() if b.get("message_thread_id") == nc and "pick one" in b.get("text", "")), None); time.sleep(0.3)
+check("... with New session and Resume buttons before anything is typed", g
+      and f"t:{nc}:new" in json.dumps(g) and f"t:{nc}:resume" in json.dumps(g), g)
+k = len(sent("editMessageText")); tap_in(f"t:{nc}:new", nc)
+check("its New session button opens the folder picker", expect("Use this folder", "editMessageText", k))
+k = len(sent("editMessageText")); tap_in(f"t:{nc}:resume", nc)
+check("its Resume button opens the past conversations", expect("conversation", "editMessageText", k))
+before = len([b for b in sent() if "pick one" in b.get("text", "")]); time.sleep(3)
+check("the buttons are not posted again while nothing happens",
+      len([b for b in sent() if "pick one" in b.get("text", "")]) == before)
+n = len(sent()); k = len(sent("editForumTopic")); in_thread("train the small model", nc)
+m = expect("Where should this go", start=n)
+check("typing in ➕ New chat asks where it should go, in that thread", m and m.get("message_thread_id") == nc, m)
+check("... the thread is named after the message", expect("train the small model", "editForumTopic", k))
+nc2 = new_chat_id(not_this=nc)
+check("... and a fresh empty ➕ New chat appears", nc2 and nc2 != nc, (nc, nc2))
+k = len(sent("deleteForumTopic")); tap_in(f"t:{nc}:cancel", nc)
+check("cancelling removes the used one, not the fresh one", expect(str(nc), "deleteForumTopic", k)
+      and new_chat_id() == nc2)
+k = len(sent("deleteForumTopic")); n = len(sent()); in_thread(f"/new {NT} claude", nc2)
+m = expect("Send your PIN", start=n)
+check("a command typed in ➕ New chat is answered there and does not remove it", m
+      and m.get("message_thread_id") == nc2 and len(sent("deleteForumTopic")) == k, m)
+in_thread("0000", nc2); expect("Nothing was started", start=n)
+k = len(sent("deleteForumTopic")); say_and_expect("/topics off", "Topics are off")
+check("/topics off takes the empty thread away", expect(str(nc2), "deleteForumTopic", k))
+subprocess.run(["tmux", "kill-session", "-t", "=ab-newthread"], env=ENV, capture_output=True)
+
+print("--- threads are on by default")
+def kv_clear(*keys):
+    d = _sql.connect(T + "/tg.db"); d.executemany("delete from kv where k=?", [(x,) for x in keys]); d.commit(); d.close()
+P.terminate(); P.wait(); kv_clear("topics", "topics_setup")
+ENV["AB_TG_TOPICS_DEFAULT"] = "1"; n = len(sent()); k = len(sent("setMySettings")); P = bridge()
+check("a fresh bridge switches threads on by itself, and says so once", expect("every session now has its own thread", start=n, secs=15)
+      and [b for b in sent("setMySettings")[k:] if b.get("has_topics_enabled") is True])
+check("/topics off still wins", say_and_expect("/topics off", "Topics are off"))
+P.terminate(); P.wait(); kv_clear("topics_setup"); n = len(sent()); k = len(sent("setMySettings")); P = bridge(); time.sleep(4)
+check("... also after a restart", not expect("every session now has its own thread", start=n, secs=1)
+      and not [b for b in sent("setMySettings")[k:] if b.get("has_topics_enabled") is True])
+ENV["AB_TG_TOPICS_DEFAULT"] = "0"
+P.terminate(); P.wait(); P = bridge()
+
 print("--- /end and /exit from the phone")
 def alive(name): return subprocess.run(["tmux", "has-session", "-t", f"=ab-{name}"], env=ENV, capture_output=True).returncode == 0
 if alive("proj-one"):

@@ -221,6 +221,49 @@ def bind_clicks(command):
     bind_copy()
 
 
+MOUSE_OFF = "\033[?9l\033[?1000l\033[?1002l\033[?1003l\033[?1006l"
+
+
+def reset_mouse(wait=0.5):
+    """A terminal can get stuck reporting only mouse presses, no drags or releases, so nothing can
+    be selected (seen in VS Code's terminal). Switching its mouse reporting off and on again fixes
+    it, in place. -> the sessions whose terminals were reset."""
+    r = tmux("list-clients", "-F", "#{client_tty}\t#{session_name}")
+    clients = []
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        tty, _, name = line.partition("\t")
+        if not tty or not name.startswith("ab-"):
+            continue
+        look = tmux("display-message", "-p", "-t", f"={name}:", "#{mouse}\t#{mouse_all_flag}")
+        mouse, _, every_move = look.stdout.strip().partition("\t")
+        if look.returncode or mouse in ("0", "off"):
+            continue
+        clients.append((tty, name[3:], every_move == "1"))
+
+    def write(tty, codes):
+        try:
+            fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY)
+        except OSError:
+            return False
+        try:
+            os.write(fd, codes.encode())
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    clients = [c for c in clients if write(c[0], MOUSE_OFF)]
+    if clients:
+        time.sleep(wait)
+    done = []
+    for tty, name, every_move in clients:
+        # the last mode wins: all movement if the agent asked for that, else movement while dragging
+        on = "\033[?1006h\033[?1000h\033[?1002h" + ("\033[?1003h" if every_move else "")
+        if write(tty, on) and name not in done:
+            done.append(name)
+    return done
+
+
 def clipboard_command():
     """The command that puts stdin on the system clipboard, or None (tmux then only sends OSC 52)."""
     if shutil.which("pbcopy"):

@@ -12,6 +12,9 @@ from agentbridge.cli import windows_agent_command
 from agentbridge.drivers import winhost
 
 
+SIGN_IN = "Sign in with ChatGPT"
+
+
 class RealAgentTests(unittest.TestCase):
     def test_real_agents(self):
         shims = {}
@@ -41,6 +44,9 @@ class RealAgentTests(unittest.TestCase):
                 state = winhost.state(agent)
                 if state in ("idle", "busy", "prompt"):
                     print(f"{agent} state: {state}")
+                    break
+                if SIGN_IN in winhost.capture(agent):  # Codex 0.179+ opens on this when signed out
+                    print(f"{agent}: sign-in screen")
                     break
                 self.assertTrue(winhost.alive(agent), f"{agent} exited before rendering")
                 time.sleep(0.5)

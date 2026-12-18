@@ -127,13 +127,14 @@ Send these in the paired Telegram chat (also shown by `/help`):
 
 | Command | Description |
 | --- | --- |
-| `/list` | List shared sessions with buttons to select or watch/unwatch them. |
+| `/list` | Your shared sessions. Tap one for its controls: use, watch, log, stop, mode, end. |
 | `/new` or `/new <folder> [claude\|codex\|agy] [resume]` | Start a session from the phone. `/new` alone lets you tap through folders (or make one with **➕ New folder**, inside your home folder only), then pick the agent: **🆕** starts a new conversation, **↩ Resume** lists that agent's past conversations in the folder (newest first, with their titles) so you pick the one to continue (`claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`). If one is already open in a bridged session there, you get a button to switch to it instead of opening it twice. Typed: add `resume` after the agent. Always asks for your PIN first (set it with `agb pin`); the whole home folder, drive roots and AgentBridge's own folder are refused. If the agent asks to trust the folder you get Trust / Cancel buttons. |
 | `/use <name>` | Pick the active session. |
 | `/end [name]` (or `/exit`) | Close a session: the agent quits and its terminal closes. Asks first with **End** / **Keep** buttons; the conversation can be resumed at the computer (`claude --resume`, `codex resume`). |
 | `/watch <name>\|all` / `/unwatch <name>\|all` | Forward replies from Mac-started turns for a session (or all); `/watching` shows the list. |
 | `/unlock <name> [min]` / `/lock <name>\|all` | Temporarily relax the block list for a session with your PIN (default 15 min, max 60 min). |
 | `/board` | Refresh and re-pin the live sessions board. |
+| `/topics` | Every session has its own thread in the chat (on by default): open one and type, or tap New Chat to start a session from a message. `/topics` turns this off or on. |
 | `/status` | Show the active session's state, mode, and last hook event. |
 | `/log [n]` | Show the last `n` terminal lines (default 30, max 200; capped at 3,000 characters; border-only lines are left out). |
 | `/stop` | Send `Esc` to the active session. |
@@ -141,7 +142,7 @@ Send these in the paired Telegram chat (also shown by `/help`):
 | `/queue <text>` | Queue a message; it is sent when the agent finishes its current turn. |
 | *(any text while busy)* | Claude: typed into Claude's own queue at once (it reads it at its next step), with a **Stop & do this now** button. Codex / agy: held, with **Queue**, **Stop & send** and **Cancel** buttons. |
 | `y <id>` / `n <id>` | Allow or deny a pending approval by its 4-character id, e.g. `y a12f` (or tap the inline buttons). |
-| `/help` | List the commands. |
+| `/help` | How it works, with a button for the full command list (`/help all`). |
 | `/resume [codex\|agy]` | Past conversations from every folder, newest first (like Ctrl+A in Claude's `/resume`); tap one to continue it in its own folder. In `/new` ↩, **🌐 All folders** does the same. |
 | `/send` | Send previously attached photos/files without adding text. |
 

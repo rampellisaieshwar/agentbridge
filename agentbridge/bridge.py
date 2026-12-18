@@ -10,6 +10,7 @@ hook port: /hook, bound to 127.0.0.1, token protected. ngrok forwards to
            localhost, so "localhost only" alone would not protect it.
 """
 import asyncio
+import contextvars
 import hashlib
 import hmac
 import html
@@ -26,7 +27,7 @@ import time
 import httpx
 from .httpserver import App, HTTPException, JSONResponse, PlainTextResponse, Request, serve as http_serve
 
-from . import __version__, config, policy, update
+from . import __version__, config, live, policy, tgui, update
 from .drivers import terminal as tmuxctl
 
 MACHINE = config.MACHINE  # what phone messages call this computer
@@ -72,6 +73,9 @@ create table if not exists seen_msg_ids(id text primary key, t real);
 create table if not exists queued(id integer primary key, session text, body text);
 create table if not exists kv(k text primary key, v text);
 create table if not exists msg_sessions(message_id integer primary key, session text, t real);
+create table if not exists cards(message_id integer primary key, approval text, html text, done integer default 0);
+create table if not exists pages(id text primary key, header text, parts text, t real);
+create table if not exists topics(session text primary key, thread integer, name text);
 """
 
 REDACTIONS = [
@@ -137,29 +141,57 @@ def split_message(text, limit=PART):
     return out
 
 
-def md_to_html(md):
-    """Claude's Markdown -> Telegram HTML: code blocks, inline code, bold, headings, bullets.
-    Anything Telegram rejects is resent as plain text, so this only has to be usually right."""
-    out = []
-    for seg in re.split(r"(^\s*```[^\n]*\n.*?^\s*```\s*$)", md, flags=re.S | re.M):
-        block = re.match(r"\s*```[^\n]*\n(.*?)^\s*```\s*$", seg, re.S | re.M)
-        if block:
-            out.append("<pre>" + html.escape(block[1].rstrip("\n"), quote=False) + "</pre>")
-            continue
-        codes = []
+md_to_html = tgui.md_to_html
+MAX_PAGES = 12   # Telegram: a long reply is one message with ◀ ▶; longer than this is a file too
 
-        def keep(m):
-            codes.append(m[1])
-            return f"\x00{len(codes) - 1}\x00"
-        s = re.sub(r"`([^`\n]+)`", keep, seg)
-        s = html.escape(s, quote=False)
-        s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
-        s = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", s)
-        s = re.sub(r"(?m)^(\s*)[-*]\s+", r"\1• ", s)
-        s = re.sub(r"\x00(\d+)\x00", lambda m: "<code>" + html.escape(codes[int(m[1])], quote=False)
-                   + "</code>", s)
-        out.append(s)
-    return "".join(out)
+
+def page_buttons(page_id, i, total):
+    row = []
+    if i > 0:
+        row.append({"text": "◀", "callback_data": f"pg:{page_id}:{i - 1}"})
+    row.append({"text": f"{i + 1} / {total}", "callback_data": f"pg:{page_id}:{i}"})
+    if i < total - 1:
+        row.append({"text": "▶", "callback_data": f"pg:{page_id}:{i + 1}"})
+    return [row]
+
+
+def say_done(session, text):
+    """A finished reply on Telegram: one message, headed by the conversation's name and how long
+    it took, answering the message that started it. More than one part: pages, turned in place."""
+    text = redact((text or "").strip()) or "(no text)"
+    turn = take_turn(session)
+    agent = AGENT_NAMES.get(tmuxctl.agent(session), "")
+    seconds = time.time() - turn["t"] if turn.get("t") else None
+    header = tgui.reply_header(session, redact(session_title(session)), agent, seconds)
+    parts = split_message(text)
+    meta = {"header": header, "reply_to": turn.get("message_id")}
+    buttons = menu_row() or None
+    if len(parts) > MAX_PAGES:
+        say_doc(f"{session}-reply-{time.strftime('%H%M%S')}.md", text, f"[{session}] full reply")
+        parts = parts[:1]
+    elif len(parts) > 1:
+        page_id = secrets.token_hex(4)
+        DB.execute("delete from pages where t < ?", (time.time() - 7 * 86400,))
+        DB.execute("insert into pages values(?,?,?,?)", (page_id, header, json.dumps(parts), time.time()))
+        buttons = page_buttons(page_id, 0, len(parts)) + menu_row()
+    say(f"[{session}] {parts[0]}", buttons=buttons, fmt="done", meta=meta)
+
+
+async def page_tap(client, chat, q, page_id, i):
+    row = DB.execute("select * from pages where id=?", (page_id,)).fetchone()
+    parts = json.loads(row["parts"]) if row else []
+    message = q.get("message") or {}
+    if not row or not 0 <= i < len(parts) or not message.get("message_id"):
+        return await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"],
+                             text="This reply is too old to page through.")
+    await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"])
+    markup = {"inline_keyboard": page_buttons(page_id, i, len(parts)) + menu_row()}
+    ok = await tg_call(client, "editMessageText", chat_id=chat, message_id=message["message_id"],
+                       text=row["header"] + "\n\n" + md_to_html(parts[i]), parse_mode="HTML",
+                       link_preview_options={"is_disabled": True}, reply_markup=markup)
+    if not ok:  # formatting refused: the text matters more
+        await tg_call(client, "editMessageText", chat_id=chat, message_id=message["message_id"],
+                      text=parts[i], reply_markup=markup)
 
 
 def say_reply(session, label, text):
@@ -194,11 +226,16 @@ def note(text):
     say(text, fmt="note")
 
 
-def say(text, buttons=None, fmt=None):
+def say(text, buttons=None, fmt=None, card=None, meta=None):
     """Queue a message. buttons: rows of {"text", "callback_data"}; Telegram only.
-    fmt="md": render Markdown on Telegram, falling back to plain text. fmt="note": silent italic."""
-    DB.execute("insert into outbox(body, buttons, fmt, created) values(?,?,?,?)",
-               (redact(text)[:BODY_CAP], json.dumps(buttons) if buttons else None, fmt, time.time()))
+    fmt="md": render Markdown on Telegram, falling back to plain text. fmt="note": silent italic.
+    fmt="mono": text, then a monospace block after tgui.MONO. fmt="done": a finished reply.
+    card: the approval this message asks about; the message is closed when the approval is."""
+    if THREAD.get() and not HEADER.match(text):
+        meta = {**(meta or {}), "thread": THREAD.get()}
+    DB.execute("insert into outbox(body, buttons, fmt, card, meta, created) values(?,?,?,?,?,?)",
+               (redact(text)[:BODY_CAP], json.dumps(buttons) if buttons else None, fmt, card,
+                json.dumps(meta) if meta else None, time.time()))
     WAKE.set()
 
 
@@ -213,6 +250,322 @@ def describe(tool, tool_input):
     if tool_input.get("command"):  # Bash, PowerShell, ...: show the command, not the raw JSON
         return tool_input["command"]
     return tool_input.get("file_path") or tool_input.get("notebook_path") or json.dumps(tool_input)
+
+
+# ---- one topic per session ------------------------------------------------------------
+# Optional (/topics on). Telegram can split the private chat with a bot into topics; each shared
+# session then gets its own: its messages are sent there, and what is typed there goes to it.
+# A topic is made the first time a session has something to say. Whenever Telegram refuses a
+# topic (deleted, topics switched off) the message goes to the main chat instead: never lost.
+
+TOPIC_LOCK = asyncio.Lock()
+# A thread the person opened with Telegram's New Chat, not tied to a session yet: {thread: first message}.
+# While an update from such a thread is handled, THREAD is that thread, so the answers (folder
+# picker, PIN question) appear in it; tasks started from there inherit it.
+LOOSE = {}
+THREAD = contextvars.ContextVar("thread", default=None)
+FIRST_TASK = {}  # session -> the message that opened its thread, sent once the agent is ready
+
+
+def thread_of_update(message):
+    thread = (message or {}).get("message_thread_id")
+    if thread and is_new_chat(thread) and topics_on():
+        NEW_CHAT_BUMP["busy"] = time.time() + 180  # the person is in it: leave its messages alone
+        kv_set("newchat_msg", "")  # the buttons may turn into a picker now: never delete that
+        LOOSE.setdefault(thread, "")  # a command typed there (/new ...) keeps the thread for its session
+    return thread if thread and (thread in LOOSE or session_of_topic(message)) else None
+
+
+# Telegram's own "New Chat" tab shows every message of every thread, so it never looks new. The
+# bot keeps one really empty thread instead; once it is used, the next empty one is made.
+NEW_CHAT = "➕ New chat"
+NEW_CHAT_RETRY = {"at": 0.0}
+# Telegram orders threads by their newest message and bots cannot pin one. So after another thread
+# gets a message, the New chat buttons are posted again (silently) and the old ones removed.
+NEW_CHAT_BUMP = {"at": 0.0, "busy": 0.0}
+NEW_CHAT_QUIET = float(os.environ.get("AB_TG_NEWCHAT_QUIET", "3"))
+
+
+def new_chat_behind(thread):
+    if thread and not is_new_chat(thread):
+        NEW_CHAT_BUMP["at"] = time.time() + NEW_CHAT_QUIET
+
+
+async def new_chat_loop():
+    async with httpx.AsyncClient(timeout=15) as client:
+        while True:
+            await asyncio.sleep(0.5)
+            now = time.time()
+            if not NEW_CHAT_BUMP["at"] or now < max(NEW_CHAT_BUMP["at"], NEW_CHAT_BUMP["busy"]):
+                continue
+            NEW_CHAT_BUMP["at"] = 0.0
+            thread = kv_get("newchat_thread")
+            if not thread or not topics_on() or not tg_chat():
+                continue
+            old = kv_get("newchat_msg")
+            kv_set("newchat_greeted", "")
+            if await greet_new_chat(client, int(thread)) and old:
+                await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=int(old))
+
+
+def is_new_chat(thread):
+    return str(thread) == kv_get("newchat_thread")
+
+
+def new_chat_used(thread):
+    if is_new_chat(thread):
+        kv_set("newchat_thread", "")
+        NEW_CHAT_RETRY["at"] = 0.0
+        NEW_CHAT_BUMP["busy"] = 0.0
+
+
+async def greet_new_chat(client, thread):
+    """The buttons are there before anything is typed: an empty thread says nothing about what to do."""
+    if kv_get("newchat_greeted") == str(thread):
+        return True
+    r = await tg_call(client, "sendMessage", chat_id=tg_chat(), message_thread_id=thread,
+                      disable_notification=True, text="Type your task, or pick one:",
+                      reply_markup={"inline_keyboard": [
+                          [{"text": "🆕 New session", "callback_data": f"t:{thread}:new", "style": "primary"}],
+                          [{"text": "↩ Resume a past one", "callback_data": f"t:{thread}:resume"}]]})
+    if r:
+        kv_set("newchat_greeted", thread)
+        kv_set("newchat_msg", (r.get("result") or {}).get("message_id") or "")
+    return bool(r)
+
+
+def new_thread_id(r):
+    """The thread of a createForumTopic answer; None when Telegram refused or sent something else."""
+    result = (r or {}).get("result")
+    return result.get("message_thread_id") if isinstance(result, dict) else None
+
+
+async def ensure_new_chat(client):
+    if not topics_on() or time.time() < NEW_CHAT_RETRY["at"]:
+        return
+    if kv_get("newchat_thread"):
+        if not await greet_new_chat(client, int(kv_get("newchat_thread"))):
+            NEW_CHAT_RETRY["at"] = time.time() + 300
+        return
+    NEW_CHAT_RETRY["at"] = time.time() + 300  # if Telegram refuses, not on every poll
+    r = await tg_call(client, "createForumTopic", chat_id=tg_chat(), name=NEW_CHAT)
+    thread = new_thread_id(r)
+    if thread:
+        kv_set("newchat_thread", thread)
+        NEW_CHAT_RETRY["at"] = 0.0
+        await greet_new_chat(client, thread)
+
+
+def menu_row():
+    """Telegram draws no Menu button inside a thread, so replies there carry one."""
+    return [[{"text": "☰ Menu", "callback_data": "menu:-"}]] if topics_on() else []
+
+
+async def menu_tap(client, q):
+    session = session_of_topic(q.get("message"))
+    if not session or session not in tmuxctl.shared_names():
+        return await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"],
+                             text="This session is not running any more.")
+    await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"])
+    text, rows = session_view(session)
+    say(text, buttons=rows)
+
+
+async def offer_thread(client, message, text):
+    """The first message in a new thread: ask what it should become."""
+    thread = message["message_thread_id"]
+    if is_new_chat(thread):  # it is a chat now: name it after the message, make the next empty one
+        await tg_call(client, "editForumTopic", chat_id=tg_chat(), message_thread_id=thread,
+                      name=history_one(redact(text), 60))
+        new_chat_used(thread)
+    LOOSE[thread] = text
+    for old in list(LOOSE)[:-20]:
+        LOOSE.pop(old, None)
+    THREAD.set(thread)
+
+    def b(label, action, **more):
+        return [{"text": label, "callback_data": f"t:{thread}:{action}", **more}]
+    rows = [b("🆕 New session", "new", style="primary"), b("↩ Resume a past one", "resume")]
+    for name in tmuxctl.shared_names()[:6]:
+        title = session_title(name)
+        rows.append(b("💬 Send to " + history_one(f"{name} · {title}" if title else name, 38), f"s:{name}"))
+    rows.append(b("✖ Cancel", "cancel"))
+    preview = text if len(text) <= 300 else text[:300] + "…"
+    say(f"Where should this go?\n“{preview}”", buttons=rows)
+
+
+def bind_thread(session):
+    """A session started from a new thread takes that thread as its own."""
+    thread = THREAD.get()
+    if not thread or thread not in LOOSE:
+        return
+    text = LOOSE.pop(thread)
+    new_chat_used(thread)
+    DB.execute("delete from topics where thread=?", (thread,))
+    DB.execute("insert or replace into topics values(?,?,'')", (session, thread))  # '': renamed on first send
+    if text:
+        FIRST_TASK[session] = text
+
+
+async def send_to_running(client, name):
+    """The new thread's message was meant for a session that already exists: it goes there."""
+    thread = THREAD.get()
+    text = LOOSE.pop(thread, "")
+    new_chat_used(thread)
+    THREAD.set(None)
+    kv_set("active", name)
+    await tg_call(client, "deleteForumTopic", chat_id=tg_chat(), message_thread_id=thread)
+    if text:
+        await handle_text(text, target=name)
+
+
+async def thread_tap(client, chat, q, thread, action):
+    message = q.get("message") or {}
+    if thread not in LOOSE:
+        return await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"],
+                             text="This is out of date. Send your message again.")
+    THREAD.set(thread)
+    if action.startswith("s:") and action[2:] not in tmuxctl.shared_names():
+        return await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=f"{action[2:]} is gone.")
+    await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"])
+    if action.startswith("s:"):
+        return await send_to_running(client, action[2:])
+    if action == "cancel":
+        LOOSE.pop(thread, None)
+        THREAD.set(None)
+        return await tg_call(client, "deleteForumTopic", chat_id=chat, message_thread_id=thread)
+    if action == "resume":
+        pid = new_picker(os.path.expanduser("~"), "claude")
+        await asyncio.to_thread(open_history, pid, "claude", True)
+    else:
+        pid = new_picker("" if sys.platform == "win32" else os.path.expanduser("~"))
+    text, rows = picker_view(pid)
+    if message.get("message_id"):
+        await tg_call(client, "editMessageText", chat_id=chat, message_id=message["message_id"],
+                      text=text, reply_markup={"inline_keyboard": rows})
+
+
+async def topics_default(client):
+    """Threads are on unless the person turned them off. Tried once; a bot that Telegram won't
+    switch stays in one chat."""
+    if kv_get("topics") == "0" or kv_get("topics_setup") == "2" or os.environ.get("AB_TG_TOPICS_DEFAULT") == "0":
+        return
+    ok = await tg_call(client, "setMySettings", has_topics_enabled=True)
+    if ok:
+        await tg_call(client, "setMySettings", allows_users_to_create_topics=False)  # we make ➕ New chat
+    elif kv_get("topics") != "1":
+        me = ((await tg_call(client, "getMe") or {}).get("result") or {})
+        if not me.get("has_topics_enabled"):
+            return
+    kv_set("topics_setup", "2")
+    if kv_get("topics") != "1":
+        kv_set("topics", "1")
+        say(f"New: every session now has its own thread in this chat. Open one and type, or open {NEW_CHAT} "
+            "to start something. Prefer one chat? /topics")
+        for name in tmuxctl.shared_names():
+            note(f"[{name}] Type here to talk to this session.")
+
+
+def topics_on():
+    return TRANSPORT == "telegram" and kv_get("topics") == "1"
+
+
+def thread_of(session):
+    """For calls that may go to a session's topic if it already has one."""
+    if not session or not topics_on():
+        return {}
+    row = DB.execute("select thread from topics where session=?", (session,)).fetchone()
+    return {"message_thread_id": row["thread"]} if row else {}
+
+
+def session_of_topic(message):
+    thread = message.get("message_thread_id")
+    if not thread or not topics_on():
+        return None
+    row = DB.execute("select session from topics where thread=?", (thread,)).fetchone()
+    return row["session"] if row else None
+
+
+def topic_name(session):
+    title = redact(session_title(session))
+    return (f"{session} · {title}" if title else session)[:128]  # name first: Telegram cuts the end
+
+
+async def ensure_topic(client, session):
+    """-> {"message_thread_id": n} for a shared session, creating or renaming its topic; else {}."""
+    if not session or not topics_on() or session not in tmuxctl.shared_names():
+        return thread_of(session)
+    async with TOPIC_LOCK:
+        name = topic_name(session)
+        row = DB.execute("select * from topics where session=?", (session,)).fetchone()
+        if row:
+            if row["name"] != name and await tg_call(client, "editForumTopic", chat_id=tg_chat(),
+                                                     message_thread_id=row["thread"], name=name):
+                DB.execute("update topics set name=? where session=?", (name, session))
+            return {"message_thread_id": row["thread"]}
+        r = await tg_call(client, "createForumTopic", chat_id=tg_chat(), name=name)
+        thread = new_thread_id(r)
+        if not thread:
+            log.warning("could not create a topic for %s; using the main chat", session)
+            return {}
+        DB.execute("insert or replace into topics values(?,?,?)", (session, thread, name))
+        return {"message_thread_id": thread}
+
+
+# Telegram's own notices about threads and pins arrive as messages. They are not from the person.
+SERVICE_KEYS = ("forum_topic_created", "forum_topic_edited", "forum_topic_closed", "forum_topic_reopened",
+                "general_forum_topic_hidden", "general_forum_topic_unhidden", "pinned_message")
+
+
+async def drop_loose_topic(client, message, text):
+    """With topics on, Telegram can make a thread out of a command ("/topics on"). A thread that
+    belongs to no session and was made by a command is removed once the command has run."""
+    thread = message.get("message_thread_id")
+    if not thread or not message.get("is_topic_message") or not text.startswith("/"):
+        return
+    if thread in LOOSE or DB.execute("select 1 from topics where thread=?", (thread,)).fetchone():
+        return
+    await tg_call(client, "deleteForumTopic", chat_id=tg_chat(), message_thread_id=thread)
+
+
+def topic_refused(r, session):
+    """True if a send failed because its topic is unusable; the mapping is then forgotten."""
+    if r.status_code != 400 or not re.search(r"message thread|topic", r.text, re.I):
+        return False
+    DB.execute("delete from topics where session=?", (session,))
+    return True
+
+
+async def topics_command(rest):
+    want = rest.lower()
+    if want not in ("on", "off"):
+        on = topics_on()
+        return say(f"Topics are {'on' if on else 'off'}. With topics, every session has its own thread in this "
+                   f"chat: open one and type, or open {NEW_CHAT} to start something.",
+                   buttons=[[{"text": "✓ On" if on else "On", "callback_data": "tp:on"},
+                             {"text": "Off" if on else "✓ Off", "callback_data": "tp:off"}]])
+    async with httpx.AsyncClient(timeout=15) as client:
+        ok = await tg_call(client, "setMySettings", has_topics_enabled=want == "on")
+        if want == "on":
+            await tg_call(client, "setMySettings", allows_users_to_create_topics=False)  # we make ➕ New chat
+        me = ((await tg_call(client, "getMe") or {}).get("result") or {})
+    if kv_get("newchat_thread"):  # off: it goes. on: a fresh one, in case the old one was deleted
+        async with httpx.AsyncClient(timeout=15) as client:
+            await tg_call(client, "deleteForumTopic", chat_id=tg_chat(), message_thread_id=int(kv_get("newchat_thread")))
+        kv_set("newchat_thread", "")
+    NEW_CHAT_RETRY["at"] = 0.0
+    if want == "off":
+        kv_set("topics", "0")
+        return note("Topics are off. Everything comes to this chat again.")
+    if not ok and not me.get("has_topics_enabled"):
+        return say("Telegram did not let me switch topics on. Do it once in @BotFather "
+                   "(open its app, pick this bot, turn on Threaded Mode), then send /topics on again.")
+    kv_set("topics", "1")
+    say("Topics are on. Each session has its own thread: open it and type to talk to that session. "
+        "A new session gets one when it first says something.\nIf you don't see threads, close and "
+        "reopen this chat, and update Telegram. /topics off undoes this.")
+    for name in tmuxctl.shared_names():  # a first line in each makes its thread now
+        note(f"[{name}] Type here to talk to this session.")
 
 
 # ---- outbox -----------------------------------------------------------------
@@ -254,25 +607,49 @@ async def tg_call(client, method, **body):
 
 async def send_telegram(client, row):
     if row["kind"] == "doc":
-        r = await client.post(tg_url("sendDocument"), data={"chat_id": tg_chat(), "caption": row["caption"] or ""},
-                              files={"document": (row["filename"], row["body"].encode(), "text/markdown")})
+        owner = HEADER.match(row["caption"] or "")
+        owner = owner[1] if owner else None
+        where = await ensure_topic(client, owner)
+        for attempt in (where, {}):
+            r = await client.post(tg_url("sendDocument"),
+                                  data={"chat_id": tg_chat(), "caption": row["caption"] or "",
+                                        **{k: str(v) for k, v in attempt.items()}},
+                                  files={"document": (row["filename"], row["body"].encode(), "text/markdown")})
+            if not attempt or not topic_refused(r, owner):
+                break
         return r, None
-    session, rendered, plain = render(row["body"] or "(empty)", row["fmt"])
+    meta = json.loads(row["meta"]) if row["meta"] else {}
+    session, rendered, plain = render(row["body"] or "(empty)", row["fmt"], meta)
     body = {"chat_id": tg_chat(), "text": plain, "disable_web_page_preview": True}
     if row["fmt"] == "note":
         body["disable_notification"] = True
+    if meta.get("reply_to"):
+        body["reply_parameters"] = {"message_id": meta["reply_to"], "allow_sending_without_reply": True}
     if row["buttons"]:
         body["reply_markup"] = {"inline_keyboard": json.loads(row["buttons"])}
+    body.update(await ensure_topic(client, session))
+    if meta.get("thread") and "message_thread_id" not in body:
+        body["message_thread_id"] = meta["thread"]
     r = None
     if len(rendered) <= 4096:
         r = await client.post(tg_url("sendMessage"), json={**body, "text": rendered, "parse_mode": "HTML"})
+        if "message_thread_id" in body and topic_refused(r, session):
+            body.pop("message_thread_id")
+            r = await client.post(tg_url("sendMessage"), json={**body, "text": rendered, "parse_mode": "HTML"})
+        if r.status_code < 300:
+            new_chat_behind(body.get("message_thread_id"))
         if r.status_code == 400:
             log.info("outbox %s: Telegram refused the formatting, sending plain text", row["id"])
             r = None
     if r is None:
         r = await client.post(tg_url("sendMessage"), json=body)
+        if "message_thread_id" in body and topic_refused(r, session):
+            body.pop("message_thread_id")
+            r = await client.post(tg_url("sendMessage"), json=body)
     if session and r.status_code < 300:
         remember_message(r, session)
+    if row["card"] and r.status_code < 300:
+        remember_card(r, row["card"], rendered)
     retry_after = None
     if r.status_code == 429:
         try:
@@ -285,9 +662,10 @@ async def send_telegram(client, row):
 HEADER = re.compile(r"^\[([a-z0-9][a-z0-9_-]{0,30})\] ?")
 
 
-def render(text, fmt):
+def render(text, fmt, meta=None):
     """Internal text says "[name] ..."; Telegram shows a bold "▸ name" header (or, for a status
-    note, one italic line). Returns (session, html, plain fallback)."""
+    note, one italic line; for a finished reply, meta's header). Returns (session, html, plain
+    fallback)."""
     m = HEADER.match(text)
     session = m[1] if m else None
     rest = text[m.end():] if m else text
@@ -295,7 +673,14 @@ def render(text, fmt):
     if fmt == "note":
         who = f"▸ {session} · " if session else ""
         return session, f"<i>{esc(who + rest)}</i>", who + rest
-    body = md_to_html(rest) if fmt == "md" else esc(rest)
+    if fmt == "done":
+        header = (meta or {}).get("header", "")
+        plain = html.unescape(re.sub(r"<[^>]+>", "", header))
+        return session, header + "\n\n" + tgui.folded(rest), plain + "\n\n" + rest
+    if fmt == "mono":
+        body, rest = tgui.with_mono(rest), rest.replace(tgui.MONO, "\n")
+    else:
+        body = md_to_html(rest) if fmt == "md" else esc(rest)
     if session:
         return session, f"<b>▸ {esc(session)}</b>  {body}", f"▸ {session}  {rest}"
     return session, body, rest
@@ -362,6 +747,70 @@ async def outbox_loop():
 
 
 # ---- approvals --------------------------------------------------------------
+# On Telegram a request is a card: when it is answered anywhere, expires or is cancelled, that
+# same message says so and loses its buttons, instead of a second message arriving.
+
+def remember_card(r, approval_id, rendered):
+    try:
+        message_id = r.json()["result"]["message_id"]
+    except (ValueError, KeyError, TypeError):
+        return
+    DB.execute("insert or replace into cards values(?,?,?,0)", (message_id, approval_id, rendered))
+    WAKE.set()
+
+
+async def settle_cards(client):
+    rows = DB.execute("select c.*, a.status, a.tool from cards c join approvals a on a.id = c.approval "
+                      "where c.done = 0 and a.status != 'pending'").fetchall()
+    for row in rows:
+        if row["tool"] == "AskUserQuestion" and row["status"] == "answered":
+            DB.execute("update cards set done=1 where message_id=?", (row["message_id"],))
+            continue  # each question already shows the answer that was tapped
+        line = tgui.CARD_DONE.get(row["status"], row["status"]).format(machine=MACHINE)
+        if tmuxctl.is_private(session_of_approval(row["approval"])):
+            line = "🔒 Closed: that session was made private"
+        r = await client.post(tg_url("editMessageText"), json={
+            "chat_id": tg_chat(), "message_id": row["message_id"], "parse_mode": "HTML",
+            "text": row["html"] + "\n\n<i>" + html.escape(line, quote=False) + "</i>"})
+        if r.status_code < 300 or r.status_code == 400:  # 400: deleted, or already says this
+            DB.execute("update cards set done=1 where message_id=?", (row["message_id"],))
+
+
+def session_of_approval(approval_id):
+    row = DB.execute("select session from approvals where id=?", (approval_id,)).fetchone()
+    return row["session"] if row else ""
+
+
+async def card_loop():
+    async with httpx.AsyncClient(timeout=15) as client:
+        while True:
+            try:
+                if tg_chat():
+                    await settle_cards(client)
+            except httpx.HTTPError:
+                pass  # offline: next round
+            except Exception:
+                log.exception("closing an approval card failed")
+            await asyncio.sleep(0.7)
+
+
+def approval_closed(text, as_note=False):
+    """An approval or question ended without the phone. Telegram shows it on the card itself."""
+    if TRANSPORT != "telegram":
+        (note if as_note else say)(text)
+
+
+def ask_approval(session, approval_id, tool, tool_input, plain):
+    """The Allow / Deny message. plain: the WhatsApp wording, answered by typing."""
+    if TRANSPORT != "telegram":
+        return say(f"[{session}] {plain}\n\nReply: y {approval_id}  or  n {approval_id}  ({APPROVAL_TTL // 60} min)")
+    who = AGENT_NAMES.get(tmuxctl.agent(session), "the agent") if session in tmuxctl.names() else "the agent"
+    question, path, detail = tgui.approval_parts(who, tool, tool_input)
+    text = f"[{session}] 🔐 {question}" + (f"\n{path}" if path else "") + tgui.MONO + detail
+    say(text, fmt="mono", card=approval_id,
+        buttons=[[{"text": "Allow", "callback_data": f"y:{approval_id}", "style": "success"},
+                  {"text": "Deny", "callback_data": f"n:{approval_id}", "style": "danger"}]])
+
 
 def close_approval(approval_id, status):
     """Atomic, so an approval can only ever be used once."""
@@ -399,16 +848,16 @@ async def await_decision(request, session, approval_id, future, started, what):
                 return future.result()
             if await request.is_disconnected():
                 if close_approval(approval_id, "closed"):
-                    say(f"[{session}] {what} {approval_id} closed at the {MACHINE}.")
+                    approval_closed(f"[{session}] {what} {approval_id} closed at the {MACHINE}.")
                 return None
             if tmuxctl.is_private(session):
                 if close_approval(approval_id, "closed"):
-                    say(f"{what} {approval_id} closed: that session was made private.")
+                    approval_closed(f"{what} {approval_id} closed: that session was made private.")
                 return None
             if time.time() >= started + APPROVAL_TTL:
                 if close_approval(approval_id, "expired"):
-                    say(f"[{session}] {what} {approval_id} expired. Nothing was decided; "
-                        f"it is still waiting at the {MACHINE}.")
+                    approval_closed(f"[{session}] {what} {approval_id} expired. Nothing was decided; "
+                                    f"it is still waiting at the {MACHINE}.")
                 return None
     finally:
         WAITERS.pop(approval_id, None)
@@ -454,7 +903,7 @@ def send_question(quiz_id):
     if described:
         lines += [""] + described
     quiz["picked"] = set()
-    say("\n".join(lines), buttons=quiz_keyboard(quiz_id, qi))
+    say("\n".join(lines), buttons=quiz_keyboard(quiz_id, qi), card=quiz_id)
 
 
 def record_answer(quiz_id, answer):
@@ -510,10 +959,7 @@ async def wait_for_approval(request, session, payload):
     if tool == "AskUserQuestion":
         return await wait_for_answers(request, session, tool_input)
     approval_id, future, started = new_approval(session, tool, tool_input)
-    say(f"[{session}] Allow {tool}?\n{tail(describe(tool, tool_input), 1200)}\n\n"
-        f"Reply: y {approval_id}  or  n {approval_id}  ({APPROVAL_TTL // 60} min)",
-        buttons=[[{"text": "✅ Allow", "callback_data": f"y:{approval_id}"},
-                  {"text": "❌ Deny", "callback_data": f"n:{approval_id}"}]])
+    ask_approval(session, approval_id, tool, tool_input, f"Allow {tool}?\n{tail(describe(tool, tool_input), 1200)}")
     return {"decision": await await_decision(request, session, approval_id, future, started, "Approval")}
 
 
@@ -548,7 +994,7 @@ async def agy_check(name):
     if current:  # prompt gone (answered at the Mac) or replaced by another one
         AGY_OPEN.pop(name, None)
         if close_approval(current[0], "terminal"):
-            note(f"[{name}] Approval {current[0]} was answered at the {MACHINE}.")
+            approval_closed(f"[{name}] Approval {current[0]} was answered at the {MACHINE}.", as_note=True)
         waiter = WAITERS.get(current[0])
         if waiter and not waiter[0].done():
             waiter[0].set_result(None)
@@ -561,10 +1007,7 @@ async def agy_check(name):
         return
     approval_id, future, started = new_approval(name, "AgyPrompt", {"command": command})
     AGY_OPEN[name] = (approval_id, command)
-    say(f"[{name}] Allow command?\n{tail(command, 1200)}\n\n"
-        f"Reply: y {approval_id}  or  n {approval_id}  ({APPROVAL_TTL // 60} min)",
-        buttons=[[{"text": "✅ Allow", "callback_data": f"y:{approval_id}"},
-                  {"text": "❌ Deny", "callback_data": f"n:{approval_id}"}]])
+    ask_approval(name, approval_id, "AgyPrompt", {"command": command}, f"Allow command?\n{tail(command, 1200)}")
     asyncio.create_task(agy_act(name, approval_id, future, started, command))
 
 
@@ -576,12 +1019,12 @@ async def agy_act(name, approval_id, future, started, command):
                 break
             if tmuxctl.is_private(name):
                 if close_approval(approval_id, "closed"):
-                    say(f"Approval {approval_id} closed: that session was made private.")
+                    approval_closed(f"Approval {approval_id} closed: that session was made private.")
                 return
             if time.time() >= started + APPROVAL_TTL:
                 if close_approval(approval_id, "expired"):
-                    say(f"[{name}] Approval {approval_id} expired. Nothing was decided; "
-                        f"it is still waiting at the {MACHINE}.")
+                    approval_closed(f"[{name}] Approval {approval_id} expired. Nothing was decided; "
+                                    f"it is still waiting at the {MACHINE}.")
                 return
         decision = future.result()
         if decision not in ("allow", "deny"):
@@ -628,10 +1071,16 @@ def settle_at_terminal(session, payload):
             if waiter and not waiter[0].done():
                 waiter[0].set_result(None)
             what = "Question" if row["tool"] == "AskUserQuestion" else "Approval"
-            note(f"[{session}] {what} {row['id']} was answered at the {MACHINE}.")
+            approval_closed(f"[{session}] {what} {row['id']} was answered at the {MACHINE}.", as_note=True)
 
 
 # ---- hook port --------------------------------------------------------------
+
+TURNS = {}  # session -> {"t": when the running turn began, "message_id": the phone message that began it}
+
+
+def take_turn(session):
+    return TURNS.pop(session, {})
 
 hook_app = App()
 
@@ -720,18 +1169,31 @@ async def hook(request: Request):
     if event == "TerminalClosed":  # from the terminal itself (agb), not from the agent
         asyncio.create_task(terminal_closed(session, payload, kv_get(f"conv:{session}")))
         return {}
+    if event == "UserPromptSubmit":
+        if now - TURNS.get(session, {}).get("t", 0) > 60:  # not the phone message that was just typed in
+            TURNS[session] = {"t": now}
     if event in ("SessionStart", "UserPromptSubmit") and payload.get("session_id"):
         note_conversation(session, str(payload["session_id"]), event)
+    if payload.get("session_id") and session in WORKING:
+        WORKING[session]["conversation"] = str(payload["session_id"])  # agy names it here only
     if event == "PermissionRequest":
         if await asyncio.to_thread(at_terminal, session, payload):
             return {}  # no decision: the agent asks at the terminal, where the person is
         return await wait_for_approval(request, session, payload)
     if event == "PostToolUse":
         settle_at_terminal(session, payload)
+        entry = WORKING.get(session)
+        line = live.step(payload.get("tool_name", ""), payload.get("tool_input"))
+        if entry and line:
+            entry["steps"] = (entry["steps"] + [redact(line)])[-STEPS_SHOWN:]
     elif event == "Stop":
         finish_working(session)
         if hears(session, payload):
-            say_reply(session, "Done", payload.get("last_assistant_message"))
+            if TRANSPORT == "telegram":
+                say_done(session, payload.get("last_assistant_message"))
+            else:
+                say_reply(session, "Done", payload.get("last_assistant_message"))
+        take_turn(session)
         asyncio.create_task(deliver_queued(session))
     elif event == "StopFailure":
         finish_working(session)
@@ -900,17 +1362,41 @@ def looks_like_pin(text):
         and policy.pin_ok(RUN_DIR, text)
 
 
+async def delete_pin_message(client, message):
+    """A PIN must not stay in the chat. Retried, and if it still cannot be deleted the person is told."""
+    why = "no answer"
+    for wait in (0, 1, 3):
+        await asyncio.sleep(wait)
+        try:
+            r = await client.post(tg_url("deleteMessage"),
+                                  json={"chat_id": tg_chat(), "message_id": message.get("message_id")})
+        except httpx.HTTPError as exc:
+            why = type(exc).__name__  # the class only: the message can hold the URL with the token
+            continue
+        if r.status_code < 300:
+            return True
+        try:
+            why = f"{r.status_code} {r.json().get('description', '')}".strip()
+        except ValueError:
+            why = str(r.status_code)
+        if "message to delete not found" in why:
+            return True
+    log.warning("could not delete a PIN message: %s", why)
+    say(f"⚠️ I could not delete your PIN message ({why}). Please delete it yourself.")
+    return False
+
+
 async def take_pin(client, message, text):
     """Handle a message while waiting for the PIN, or a PIN sent by mistake. True = consumed."""
     waiting = PIN_WAIT and time.time() - PIN_WAIT.get("t", 0) < 120
     if not waiting:
         PIN_WAIT.clear()
         if looks_like_pin(text):
-            await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=message.get("message_id"))
+            await delete_pin_message(client, message)
             say("That message was your PIN, so it was deleted and NOT sent to any session.")
             return True
         return False
-    await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=message.get("message_id"))
+    await delete_pin_message(client, message)
     wait = dict(PIN_WAIT)
     PIN_WAIT.clear()
     what = "started" if wait.get("start") else "unlocked"
@@ -1516,6 +2002,7 @@ async def start_session(agent, folder, resume=False, stop_first=False):
         return say(f"Could not start the session: {type(exc).__name__}: {exc}")
     if error:
         return say(error)
+    bind_thread(name)
     kv_set("active", name)
     STARTING[name] = time.time() + 600
     await wait_ready(name, resume)
@@ -1533,6 +2020,10 @@ async def wait_ready(name, resume=False):
                           "try /new again, or start a new one (🆕)." if resume else ""))
         if state == "idle":
             STARTING.pop(name, None)
+            task = FIRST_TASK.pop(name, "")
+            if task:
+                note(f"[{name}] Ready. Sending your message.")
+                return await handle_text(task, target=name)
             return say(f"[{name}] Ready: {tmuxctl.agent(name)}. It is now the active session: "
                        "type your task.")
         screen = tmuxctl.capture(name, 0)
@@ -1584,6 +2075,7 @@ HELP = """/list  sessions
 /unlock <name> [min]  with your PIN: allow blocked actions (max 60 min)
 /lock <name>|all  end an unlock
 /board  re-pin the live sessions board
+/topics on|off  give every session its own thread in this chat
 Photos and files go to the session too: with a caption they are sent at once, without one
 they go with your next message (/send sends them alone).
 Voice notes (if turned on with agb voice-setup): you see what was heard, then tap Send.
@@ -1598,6 +2090,18 @@ Any other text goes to the active session when idle.
 Sent while it is busy: Claude puts it in its own queue (button: Stop & do this now);
 other agents: buttons to Queue, Stop & send or Cancel.
 Reply to a [name] message to talk to that session."""
+
+
+HELP_SHORT = """Just type: it goes to your active session.
+Reply to a session's message to talk to that one instead.
+
+/list  your sessions: switch, watch, log, stop, end
+/new  start a session
+/resume  continue a past conversation
+/stop  interrupt the agent
+/log  see its terminal
+
+Photos and files work too."""
 
 
 def active_session():
@@ -1668,6 +2172,8 @@ WORK_WAKE = asyncio.Event()
 WORK_TICK = float(os.environ.get("AB_WORK_TICK", "3"))
 WORK_GRACE = float(os.environ.get("AB_WORK_GRACE", "20"))  # time the agent may take to look busy
 WORK_MAX = 3600  # stop updating after an hour
+STEPS_SHOWN = 4  # finished tool calls listed under the working line
+SAID_MAX = 1500  # characters of the agent's in-between text shown while it works
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
 DOTS = ("●○○", "○●○", "○○●")
 
@@ -1679,7 +2185,8 @@ def start_working(session):
     old = WORKING.get(session)
     if old and old["id"]:
         WORK_TRASH.append(old["id"])  # a new turn: a fresh line at the bottom of the chat
-    WORKING[session] = {"id": None, "t": time.time(), "frame": 0, "busy_seen": False, "done": False}
+    WORKING[session] = {"id": None, "t": time.time(), "frame": 0, "busy_seen": False, "done": False,
+                        "steps": [], "said": "", "drafts": True}
     WORK_WAKE.set()
 
 
@@ -1695,8 +2202,51 @@ def working_text(session, entry, waiting):
     clock = f"{secs // 60}:{secs % 60:02d}"
     who = AGENT_NAMES.get(tmuxctl.agent(session), "The agent")
     if waiting:
-        return f"▸ {session} · ⏸ {who} is waiting for you · {clock}"
-    return f"▸ {session} · ⏳ {who} is working {DOTS[entry['frame'] % len(DOTS)]} {clock}"
+        lines = [f"▸ {session} · ⏸ {who} is waiting for you · {clock}"]
+    else:
+        lines = [f"▸ {session} · ⏳ {who} is working {DOTS[entry['frame'] % len(DOTS)]} {clock}"]
+    lines += [f"✓ {line}" for line in entry["steps"]]
+    if entry["said"] and not entry["drafts"]:
+        lines += ["", "💬 " + tail(entry["said"], 500)]
+    return "\n".join(lines)
+
+
+def read_said(session, entry):
+    """The newest thing the agent wrote in this turn (runs in a thread)."""
+    agent = tmuxctl.agent(session)
+    conversation = entry.get("conversation")
+    path = live.transcript(agent, conversation) if conversation else None
+    return redact(live.said(agent, path, entry["t"])) if path else ""
+
+
+async def stream_said(client, chat, session, entry):
+    """Show the agent's in-between text as a Telegram draft (it animates, and vanishes when the
+    reply arrives). A client or server without drafts gets it inside the working message."""
+    entry.setdefault("conversation", kv_get(f"conv:{session}") or None)
+    text = await asyncio.to_thread(read_said, session, entry)
+    if text:
+        entry["said"] = text
+    if entry["said"] and entry["drafts"]:
+        ok = await tg_call(client, "sendMessageDraft", chat_id=int(chat), draft_id=int(entry["t"]) or 1,
+                           text=tail(entry["said"], SAID_MAX), **thread_of(session))
+        if not ok:
+            entry["misses"] = entry.get("misses", 0) + 1
+            entry["drafts"] = entry["misses"] < 3
+
+
+def stop_button(session):
+    return {"inline_keyboard": [[{"text": "⏹ Stop", "callback_data": f"st:{session}"}]]}
+
+
+def stop_tap(session):
+    if session not in tmuxctl.shared_names():
+        return f"{session} is gone."
+    state = tmuxctl.state(session)
+    if state != "busy":  # Esc on a permission prompt would answer it; on an idle agent it does nothing
+        return "It is waiting for your answer." if state == "prompt" else "It is not working right now."
+    tmuxctl.escape(session)
+    asyncio.create_task(deliver_when_idle(session))  # an interrupted turn sends no Stop hook
+    return "Stopped."
 
 
 async def working_tick(client, session, entry):
@@ -1721,18 +2271,24 @@ async def working_tick(client, session, entry):
         entry["id"] = None  # keep that line
         return False
     waiting = state == "prompt"
+    if not waiting:
+        await stream_said(client, chat, session, entry)
     text = working_text(session, entry, waiting)
     entry["frame"] += 1
-    if not waiting:
-        await tg_call(client, "sendChatAction", chat_id=chat, action="typing")
+    markup = {} if waiting else {"reply_markup": stop_button(session)}
     if entry["id"] is None:
-        r = await tg_call(client, "sendMessage", chat_id=chat, text=text, disable_notification=True)
+        await ensure_topic(client, session)
+    if not waiting:
+        await tg_call(client, "sendChatAction", chat_id=chat, action="typing", **thread_of(session))
+    if entry["id"] is None:
+        r = await tg_call(client, "sendMessage", chat_id=chat, text=text, disable_notification=True,
+                          **markup, **thread_of(session))
         message_id = ((r or {}).get("result") or {}).get("message_id")
         if message_id:
             entry["id"] = message_id
             DB.execute("insert or replace into msg_sessions values(?,?,?)", (message_id, session, time.time()))
     else:
-        await tg_call(client, "editMessageText", chat_id=chat, message_id=entry["id"], text=text)
+        await tg_call(client, "editMessageText", chat_id=chat, message_id=entry["id"], text=text, **markup)
     return True
 
 
@@ -1919,8 +2475,13 @@ async def handle_text(text, target=None):
     rest = rest.strip()
     command = command.lower()
     if command == "/help":
+        if TRANSPORT == "telegram" and rest.lower() != "all":
+            return say(HELP_SHORT, buttons=[[{"text": "All commands", "callback_data": "help:all"}]])
         return say(HELP)
     if command == "/list":
+        if TRANSPORT == "telegram":
+            text, rows = list_view()
+            return say(text, buttons=rows or None)
         live = tmuxctl.shared_names()
         active = kv_get("active")
         def tag(n):
@@ -1951,6 +2512,10 @@ async def handle_text(text, target=None):
         if TRANSPORT != "telegram":
             return say("/new works on Telegram only.")
         return new_command(rest)
+    if command == "/topics":
+        if TRANSPORT != "telegram":
+            return say("/topics works on Telegram only.")
+        return await topics_command(rest)
     if command == "/board":
         kv_set("board_text", "")
         asyncio.create_task(fresh_board())
@@ -1986,7 +2551,10 @@ async def handle_text(text, target=None):
         return say(f"[{session}] {tmuxctl.state(session)}, {tmuxctl.mode(session)}{last}")
     if command == "/log":
         lines = min(int(rest), 200) if rest.isdigit() else 30
-        return say(f"[{session}]\n{tail(screen_for_phone(tmuxctl.capture(session, lines)), LOG_CAP)}")
+        screen = tail(screen_for_phone(tmuxctl.capture(session, lines)), LOG_CAP)
+        if TRANSPORT == "telegram":
+            return say(f"[{session}] last {lines} lines{tgui.MONO}{screen}", fmt="mono")
+        return say(f"[{session}]\n{screen}")
     if command == "/stop":
         tmuxctl.escape(session)
         await asyncio.sleep(1.5)
@@ -2197,13 +2765,10 @@ def update_blocker_waiting():
 
 PAIR = {"code": None, "fails": 0}
 STALE = {"count": 0}
-TG_COMMANDS = [("help", "commands"), ("list", "sessions"), ("new", "start a session"), ("resume", "past conversations, all folders"), ("use", "pick the active session"),
-               ("end", "close a session (asks first)"),
-               ("status", "active session state"), ("log", "last terminal lines"),
-               ("stop", "press Esc"), ("mode", "auto or manual"), ("queue", "deliver when idle"),
-               ("watch", "get a session's replies (or: all)"), ("unwatch", "stop them (or: all)"),
-               ("watching", "what is being watched"), ("unlock", "PIN: allow blocked actions for a while"),
-               ("lock", "end an unlock"), ("board", "re-pin the sessions board")]
+# The menu shows the everyday ones; every other command still works typed (/help all).
+TG_COMMANDS = [("list", "your sessions"), ("new", "start a session"), ("resume", "continue a past conversation"),
+               ("stop", "interrupt the agent"), ("log", "see its terminal"),
+               ("topics", "a thread per session: on or off"), ("help", "how this works")]
 
 
 def pair_code_path():
@@ -2276,11 +2841,31 @@ async def handle_tg_callback(client, q):
     if action in ("y", "n") and re.fullmatch(r"[0-9a-f]{4}", arg):
         result = answer_approval(arg, action == "y")
         await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=result)
-        if message.get("message_id"):
+        card = DB.execute("select 1 from cards where message_id=?", (message.get("message_id"),)).fetchone()
+        if message.get("message_id") and not card:
             # Editing without reply_markup also removes the buttons, so they cannot be pressed twice.
             await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
                           text=(message.get("text", "") + f"\n\n→ {result}")[:4096])
         return
+    tm = re.fullmatch(r"(\d+):(new|resume|cancel|s:[a-z0-9][a-z0-9_-]{0,30})", arg) if action == "t" else None
+    if tm:
+        return await thread_tap(client, paired, q, int(tm[1]), tm[2])
+    if action == "menu":
+        return await menu_tap(client, q)
+    if action == "tp" and arg in ("on", "off"):
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"])
+        return await topics_command(arg)
+    if action == "help" and arg == "all":
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"])
+        return say(HELP)
+    if action == "st" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", arg):
+        return await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=stop_tap(arg))
+    lm = re.fullmatch(r"(all|open|use|watch|stop|log|end|auto|manual):(-|[a-z0-9][a-z0-9_-]{0,30})", arg) if action == "l" else None
+    if lm:
+        return await panel_tap(client, paired, q, lm[1], lm[2])
+    pm = re.fullmatch(r"([0-9a-f]{8}):(\d+)", arg) if action == "pg" else None
+    if pm:
+        return await page_tap(client, paired, q, pm[1], int(pm[2]))
     m = re.fullmatch(r"([0-9a-f]{4}):(\d):(\d+|t|s)", arg) if action == "q" else None
     if m:
         toast = quiz_tap(m[1], int(m[2]), m[3])
@@ -2306,6 +2891,8 @@ async def handle_tg_callback(client, q):
         await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], **({"text": toast} if toast else {}))
         if start and start[0] == "switch":
             PICKERS.pop(fm[1], None)
+            if THREAD.get() in LOOSE:
+                return await send_to_running(client, start[1])
             kv_set("active", start[1])
             if message.get("message_id"):
                 await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
@@ -2365,6 +2952,96 @@ async def handle_tg_callback(client, q):
         await handle_text(f"/use {arg}")
     elif action in ("w", "x") and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", arg):
         await handle_text(f"/{'watch' if action == 'w' else 'unwatch'} {arg}")
+
+
+# ---- /list as a control panel --------------------------------------------------------
+# One message. It lists the sessions with a button each; a tap turns it into that session's
+# controls, and ◀ turns it back. Telegram only.
+
+STATE_ICONS = {"idle": "🟢", "busy": "⏳", "prompt": "🔐"}
+
+
+def list_view():
+    live_names = tmuxctl.shared_names()
+    if not live_names:
+        return (f"No sessions. Start one with /new, or at the {MACHINE} with: agb new <name> <dir>", [])
+    active = kv_get("active")
+    lines, rows = [], []
+    for n in live_names:
+        state, folder = tmuxctl.state(n), tmuxctl.folder(n)
+        icon = STATE_ICONS.get(state, "⚪")
+        title = session_title(n) or n
+        lines.append(f"{icon} {title}{'  ← you are here' if n == active else ''}\n"
+                     f"    {n} · {tmuxctl.agent(n)} · {state}, {tmuxctl.mode(n)}"
+                     + (f" · 📂 {folder_label(folder)}" if folder else "") + (" 👁" if watching(n) else ""))
+        rows.append([{"text": f"{icon} {history_one(title, 34)}", "callback_data": f"l:open:{n}"}])
+    return "\n\n".join(lines), rows
+
+
+def session_view(name):
+    state, agent_name, mode = tmuxctl.state(name), tmuxctl.agent(name), tmuxctl.mode(name)
+    active = kv_get("active") == name
+    folder = tmuxctl.folder(name)
+    lines = [f"{STATE_ICONS.get(state, '⚪')} {session_title(name) or name}",
+             " · ".join([name, agent_name, f"{state}, {mode}"])]
+    if folder:
+        lines.append(f"📂 {folder}")
+    lines.append("")
+    lines.append("Your messages go here." if active else "Tap Use to send your messages here.")
+    if watching(name):
+        lines.append("👁 Watching: its replies come to this chat.")
+
+    def b(label, action, **more):
+        return {"text": label, "callback_data": f"l:{action}:{name}", **more}
+    first = [] if active else [b("💬 Use", "use", style="primary")]
+    first.append(b("🔕 Unwatch" if watching(name) else "👁 Watch", "watch"))
+    second = [b("📜 Log", "log")]
+    if state == "busy":
+        second.append(b("⏹ Stop", "stop"))
+    modes = []
+    if agent_name == "claude" and state == "idle":  # both shown, a tick on the one it is in
+        modes = [[b("✓ Auto" if mode == "auto" else "Auto", "auto"),
+                  b("✓ Manual (asks you first)" if mode == "manual" else "Manual (asks you first)", "manual")]]
+    return "\n".join(lines), [first, second, *modes,
+                              [b("End session", "end", style="danger")],
+                              [{"text": "◀ All sessions", "callback_data": "l:all:-"}]]
+
+
+async def panel_tap(client, chat, q, action, name):
+    message = q.get("message") or {}
+    toast, view = "", None
+    if action == "all":
+        view = list_view()
+    elif name not in tmuxctl.shared_names():
+        toast, view = f"{name} is gone.", list_view()
+    elif action == "open":
+        view = session_view(name)
+    elif action == "use":
+        kv_set("active", name)
+        toast, view = f"Your messages now go to {name}.", session_view(name)
+    elif action == "watch":
+        toast = watch_command("/unwatch" if watching(name) else "/watch", name)
+        view = session_view(name)
+    elif action == "stop":
+        toast = stop_tap(name)
+    elif action == "log":
+        await handle_text("/log", target=name)
+    elif action == "end":
+        end_command(name)
+    elif action in ("auto", "manual"):
+        if tmuxctl.agent(name) != "claude" or tmuxctl.state(name) != "idle":
+            toast = "The mode can change only while Claude is idle."
+        elif tmuxctl.mode(name) == action:
+            toast = f"It is already in {action} mode."
+        else:
+            changed = await asyncio.to_thread(tmuxctl.set_mode, name, action)
+            toast = f"Mode is now {tmuxctl.mode(name)}." if changed else f"Could not switch to {action}."
+        view = session_view(name)
+    await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], **({"text": toast[:190]} if toast else {}))
+    if view and message.get("message_id"):
+        text, rows = view
+        await tg_call(client, "editMessageText", chat_id=chat, message_id=message["message_id"],
+                      text=redact(text), reply_markup={"inline_keyboard": rows})
 
 
 def quiz_tap(quiz_id, qi, choice):
@@ -2635,6 +3312,7 @@ async def voice_tap(voice_id, choice):
 
 
 async def handle_tg_update(client, update):
+    THREAD.set(thread_of_update((update.get("callback_query") or {}).get("message") or update.get("message")))
     if "callback_query" in update:
         return await handle_tg_callback(client, update["callback_query"])
     message = update.get("message") or update.get("edited_message")
@@ -2653,13 +3331,15 @@ async def handle_tg_update(client, update):
                           (f"tg:{update.get('update_id')}", time.time()))
     if inserted.rowcount == 0:
         return
+    if any(key in message for key in SERVICE_KEYS):
+        return
     kv_set("last_inbound", time.time())
     if time.time() - int(message.get("edit_date" if edited else "date", 0)) > MAX_MESSAGE_AGE:
         STALE["count"] += 1  # summarised once per poll by telegram_loop, not one reply each
         return
     if edited:
         return await take_edit(client, message)
-    target = session_of_reply(message.get("reply_to_message") or {})
+    target = session_of_topic(message) or session_of_reply(message.get("reply_to_message") or {})
     if message.get("voice") or message.get("audio"):
         return await take_voice(client, message, target)
     if attachment_of(message):
@@ -2675,6 +3355,10 @@ async def handle_tg_update(client, update):
         return
     if take_typed_answer(text):
         return
+    thread = message.get("message_thread_id")
+    if (thread and message.get("is_topic_message") and topics_on() and not target
+            and not text.startswith("/")):
+        return await offer_thread(client, message, text)
     if ATTACH.get("paths") and not text.startswith("/"):
         return await send_attachments(text, target)
     if text.lower() == "/send":
@@ -2682,6 +3366,7 @@ async def handle_tg_update(client, update):
     if not text.startswith("/"):
         remember_prompt(message, target)
     await handle_text(text, target=target)
+    await drop_loose_topic(client, message, text)
 
 
 # ---- edited messages ---------------------------------------------------------------------
@@ -2697,6 +3382,8 @@ def remember_prompt(message, target):
     if session and message.get("message_id"):
         DB.execute("insert or replace into msg_sessions values(?,?,?)",
                    (-int(message["message_id"]), session, time.time()))  # negative: our own messages
+        if tmuxctl.state(session) == "idle":  # busy: the running turn keeps its own message
+            TURNS[session] = {"t": time.time(), "message_id": message["message_id"]}
 
 
 async def take_edit(client, message):
@@ -2720,6 +3407,9 @@ async def telegram_loop():
         await tg_call(client, "setMyCommands",
                       commands=[{"command": c, "description": d} for c, d in TG_COMMANDS])
         while True:
+            if tg_chat():
+                await topics_default(client)
+                await ensure_new_chat(client)
             try:
                 r = await client.post(tg_url("getUpdates"), json={
                     "offset": offset, "timeout": TG_POLL,
@@ -2798,7 +3488,7 @@ def setup():
     DB.execute("pragma journal_mode=wal")
     DB.executescript(SCHEMA)
     have = [r["name"] for r in DB.execute("pragma table_info(outbox)")]
-    for column in ("buttons", "fmt", "kind", "filename", "caption"):
+    for column in ("buttons", "fmt", "kind", "filename", "caption", "card", "meta"):
         if column not in have:
             DB.execute(f"alter table outbox add column {column} text")
     # A hook waiting on an old process lost its connection, so its prompt is back at the terminal.
@@ -2841,6 +3531,8 @@ async def serve():
         kv_set("board_text", "")  # redraw the board after every start (it may say "bridge off")
         workers.append(asyncio.create_task(board_loop()))
         workers.append(asyncio.create_task(working_loop()))
+        workers.append(asyncio.create_task(card_loop()))
+        workers.append(asyncio.create_task(new_chat_loop()))
     try:
         await asyncio.gather(*servers)
     finally:
