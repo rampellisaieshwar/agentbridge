@@ -88,6 +88,7 @@ check("codex command as list handled", policy.check("Bash", {"command": ["bash",
 
 print("--- screen states (fake panes on a private tmux server)")
 os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="ab-scr-")
+os.environ.pop("TMUX", None)  # run from inside tmux: without this, tmux would use that (the real) server
 bindir = tempfile.mkdtemp(prefix="ab-bin-")
 # A process tmux reports as "codex"/"agy". macOS: a copy of sleep (re-signed, or macOS kills it).
 # Linux: coreutils may be one multicall binary that refuses an unknown name, so a symlink named

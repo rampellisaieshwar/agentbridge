@@ -7,6 +7,7 @@ import httpx
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("AGENTBRIDGE_HOME", __import__("tempfile").mkdtemp(prefix="ab-home-"))  # never the real ~/.agentbridge
 sys.path.insert(0, ROOT)
+os.environ.pop("TMUX", None)  # run from inside tmux: without this, tmux would use that (the real) server
 T = ROOT + "/.ab-test/tg"; RUN = T + "/run"
 HOOK, API = 18798, 18799
 TOKEN, ME, STRANGER = "123:fake-token-value", 111, 222
@@ -69,6 +70,8 @@ class Api(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True, "result": {"file_path": f"photos/{body.get('file_id')}.jpg"}})
         if method == "sendMessage" and body.get("parse_mode") and "FORCE400" in body.get("text", ""):
             return self.reply(400, {"ok": False, "error_code": 400, "description": "can't parse entities"})
+        if method == "sendPhoto" and 'filename="odd-shape.png"' in body["multipart"]:
+            return self.reply(400, {"ok": False, "error_code": 400, "description": "Bad Request: PHOTO_INVALID_DIMENSIONS"})
         if method == "sendMessage" and FAIL_NEXT:
             code = FAIL_NEXT.pop(0)
             return self.reply(code, {"ok": False, "error_code": code, "parameters": {"retry_after": 1}})
@@ -458,6 +461,128 @@ k = len(sent("answerCallbackQuery")); tap("w:wm")
 check("Watch button works", expect("Watching wm", start=len(sent()) - 3, secs=5))
 say_and_expect("/unwatch all", "Quiet")
 check("/watch of an unknown session refused", say_and_expect("/watch nosuch", "No session nosuch"))
+
+print("--- files the agent made")
+from agentbridge import config as abconfig
+WORK = os.path.realpath(__import__("tempfile").mkdtemp(prefix="ab-made-"))  # the session's project, outside the repo
+def made(rel, data=b"data", age=0):
+    path = os.path.join(WORK, rel); os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "wb").write(data)
+    if age: os.utime(path, (time.time() - age, time.time() - age))
+    return path
+def uploads(start_photo=0, start_doc=0):
+    return [m for m in sent("sendPhoto")[start_photo:] + sent("sendDocument")[start_doc:]]
+def upload_of(name, method, start=0, secs=8):
+    return expect(r'filename=\\"' + re.escape(name) + r'\\"', method, start, secs)
+def wm_turn(reply, tools=(), origin="remote"):
+    """One turn of session wm: the prompt, its tool calls, then the reply."""
+    turn(origin); hook_as("wm", "UserPromptSubmit", {"cwd": WORK}); time.sleep(0.3)
+    for tool, tool_input in tools:
+        hook_as("wm", "PostToolUse", {"cwd": WORK, "tool_name": tool, "tool_input": tool_input})
+def wm_stop(reply):
+    hook_as("wm", "Stop", {"cwd": WORK, "last_assistant_message": reply})
+made("old-logo.png", age=300)
+n, ph, dc = len(sent()), len(sent("sendPhoto")), len(sent("sendDocument"))
+wm_turn("", [("Write", {"file_path": WORK + "/app.py", "content": "x"}), ("Write", {"file_path": "notes.txt", "content": "x"}),
+             ("Bash", {"command": "python plot.py"})])
+made("app.py", b"print('hi')\n"); made("notes.txt", b"the password: hunter2-very-secret\nline two\n")
+made("plots/chart.png", b"PNGDATA-CHART"); made("report.pdf", b"%PDF-REPORT"); made("id_rsa", b"KEYDATA"); made(".env", b"A=1")
+wm_stop("FILES-REPLY Done. The report is in `report.pdf`; the old logo old-logo.png is unchanged. Key in id_rsa.")
+reply = expect("FILES-REPLY", start=n)
+photo_up = upload_of("chart.png", "sendPhoto", ph); doc_up = upload_of("report.pdf", "sendDocument", dc)
+check("a picture a script made (named nowhere) arrives as a photo", photo_up and "PNGDATA-CHART" in photo_up["multipart"], photo_up)
+check("a PDF named in the reply arrives as a document", doc_up and "%PDF-REPORT" in doc_up["multipart"], doc_up)
+check("each says the session, the name and the size", photo_up and re.search(r"\[wm\] chart\.png · 13 B", photo_up["multipart"]), photo_up)
+with LOCK:
+    order = [m for m, b in CALLS if (m == "sendMessage" and "FILES-REPLY" in b.get("text", "")) or
+             (m in ("sendPhoto", "sendDocument") and "wm]" in b.get("multipart", ""))]
+check("the files come after the reply", order[:1] == ["sendMessage"] and len(order) == 3, order)
+offer = expect(r"Also changed: .*fl:[0-9a-f]{8}", start=n)
+check("code and text the agent wrote are offered behind one button, not sent",
+      offer and "app.py" in offer["text"] and "notes.txt" in offer["text"] and "Send all 2" in json.dumps(offer, ensure_ascii=False)
+      and not upload_of("app.py", "sendDocument", dc, 1), offer)
+time.sleep(1.5)
+everything = json.dumps(uploads(ph, dc)) + json.dumps(sent()[n:])
+check("never sent or offered: a file from before the turn, a key, a hidden file",
+      not any(x in everything.replace("old-logo.png is unchanged", "").replace("Key in id_rsa", "")
+              for x in ("old-logo", "id_rsa", "KEYDATA", ".env")), everything[:600])
+fl = re.search(r"fl:[0-9a-f]{8}", json.dumps(offer or {}))
+k, e0 = len(sent("answerCallbackQuery")), len(sent("editMessageText"))
+if fl: tap(fl[0], message_id=4711, text="files")
+code = upload_of("app.py", "sendDocument", dc); text_up = upload_of("notes.txt", "sendDocument", dc)
+check("the button sends them", code and "print('hi')" in code["multipart"] and expect("Sending", "answerCallbackQuery", k), code)
+check("a text file is redacted like a message, and says so", text_up and "hunter2" not in text_up["multipart"]
+      and "line two" in text_up["multipart"] and "secrets hidden" in text_up["multipart"], text_up)
+e = expect("Sending 2 files", "editMessageText", e0)
+check("the button goes once used", e and e["message_id"] == 4711 and "reply_markup" not in e, e)
+k = len(sent("answerCallbackQuery"))
+if fl: tap(fl[0], message_id=4711, text="files")
+check("a second tap sends nothing more", expect("too old", "answerCallbackQuery", k) and
+      len([b for b in sent("sendDocument")[dc:] if 'filename=\\"app.py' in json.dumps(b)]) == 1)
+
+n, ph, dc = len(sent()), len(sent("sendPhoto")), len(sent("sendDocument"))
+wm_turn("", [("Bash", {"command": "make shot"})]); made("odd-shape.png", b"PNG-ODD")
+wm_stop("ODD-REPLY made a screenshot")
+check("a picture Telegram refuses as a photo arrives as a file instead",
+      upload_of("odd-shape.png", "sendDocument", dc) and not upload_of("odd-shape.png", "sendPhoto", ph, 1))
+
+n, ph, dc = len(sent()), len(sent("sendPhoto")), len(sent("sendDocument"))
+wm_turn("", [("Bash", {"command": "make more"})], origin="local"); made("local-turn.png", b"PNG-LOCAL")
+wm_stop("LOCAL-REPLY made local-turn.png"); time.sleep(2.5)
+check("a turn typed at the computer (not watched): no reply, no files", not uploads(ph, dc) and not arrives("LOCAL-REPLY", 0.5), uploads(ph, dc))
+say_and_expect("/watch wm", "Watching wm")
+wm_turn("", [("Bash", {"command": "make again"})], origin="local"); made("watched-turn.png", b"PNG-WATCHED")
+wm_stop("WATCHED-REPLY made watched-turn.png")
+check("... watched: its files come with its reply", upload_of("watched-turn.png", "sendPhoto", ph)
+      and not upload_of("local-turn.png", "sendPhoto", ph, 1))
+say_and_expect("/unwatch wm", "Stopped watching wm")
+
+n, ph, dc = len(sent()), len(sent("sendPhoto")), len(sent("sendDocument"))
+wm_turn("", [("Write", {"file_path": "gone.md", "content": "x"})]); gone = made("gone.md", b"# soon gone\n")
+wm_stop("GONE-REPLY wrote gone.md")
+offer = expect(r"Files changed: gone\.md", start=n)
+check("only code changed: one quiet line with a button, nothing sent", offer and "Send it" in json.dumps(offer, ensure_ascii=False)
+      and offer.get("disable_notification") and not uploads(ph, dc), offer)
+os.remove(gone); fl = re.search(r"fl:[0-9a-f]{8}", json.dumps(offer or {}))
+if fl: tap(fl[0], message_id=4712, text="files")
+check("a file deleted before it is sent: said so, with where it was", expect(r"Could not send gone\.md: it is gone", start=n))
+check("... and the queue is not held up", say_and_expect("/watching", "Watching"))
+
+subprocess.run(["tmux", "set-option", "-t", "=ab-wm:", "@ab_private", "1"], env=ENV)
+n, ph, dc = len(sent()), len(sent("sendPhoto")), len(sent("sendDocument"))
+wm_turn("", [("Bash", {"command": "make secret"})]); made("private-turn.png", b"PNG-PRIVATE")
+wm_stop("PRIVATE-REPLY made private-turn.png"); time.sleep(2.5)
+check("a private session sends no files", not uploads(ph, dc) and not sent()[n:], (uploads(ph, dc), sent()[n:]))
+subprocess.run(["tmux", "set-option", "-t", "=ab-wm:", "@ab_private", "0"], env=ENV)
+n = len(sent()); turn("remote")
+hook_as("wm", "Stop", {"cwd": WORK, "last_assistant_message": 'CITE-REPLY :codex-file-citation{path="/x/y/cited one.pdf" purpose="output"}'})
+time.sleep(1.5)
+check("a Codex file citation reaches the phone as the file's name",
+      any("CITE-REPLY cited one.pdf" in json.dumps(b) for b in sent()[n:]) and "codex-file-citation" not in json.dumps(sent()[n:]), sent()[n:])
+turn("remote"); hook_as("wm", "PostToolUse", {"cwd": WORK, "tool_name": "Bash", "tool_input": {"command": "make public"}})
+made("public-again.png", b"PNG-PUBLIC"); wm_stop("PUBLIC-REPLY made public-again.png")  # no prompt hook, as with agy
+check("public again: a later reply does not bring what was made while private",
+      upload_of("public-again.png", "sendPhoto", ph) and not upload_of("private-turn.png", "sendPhoto", ph, 1.5))
+n, ph, dc = len(sent()), len(sent("sendPhoto")), len(sent("sendDocument"))
+wm_turn("", [("Bash", {"command": "cp scratch/twin.png twin.png"})]); made("scratch/twin.png", b"PNG-TWIN"); made("twin.png", b"PNG-TWIN")
+wm_stop("TWIN-REPLY saved twin.png"); upload_of("twin.png", "sendPhoto", ph); time.sleep(1.5)
+check("a file the agent made and then copied arrives once",
+      len([b for b in sent("sendPhoto")[ph:] if 'filename=\\"twin.png' in json.dumps(b)]) == 1, sent("sendPhoto")[ph:])
+
+abconfig.write_config({"SEND_FILES": "0"})
+n, ph, dc = len(sent()), len(sent("sendPhoto")), len(sent("sendDocument"))
+wm_turn("", [("Write", {"file_path": "off.py", "content": "x"})]); made("off.py", b"x"); made("off-turn.png", b"PNG-OFF")
+wm_stop("OFF-REPLY made off-turn.png")
+check("agb files off: the reply still comes", arrives("OFF-REPLY", 5))
+time.sleep(2)
+check("... and no files, no offer", not uploads(ph, dc) and not any("changed" in b.get("text", "") for b in sent()[n:]), uploads(ph, dc))
+abconfig.write_config({"SEND_FILES": None})
+wm_turn("", [("Bash", {"command": "make last"})]); made("on-again.png", b"PNG-ON")
+wm_stop("ON-REPLY made on-again.png")
+check("on again: files come, and not the ones from the turns in between",
+      upload_of("on-again.png", "sendPhoto", ph) and not upload_of("off-turn.png", "sendPhoto", ph, 1)
+      and not upload_of("private-turn.png", "sendPhoto", ph, 1))
+turn("local")
 subprocess.run(["tmux", "kill-session", "-t", "=ab-wm"], env=ENV, capture_output=True)
 
 print("--- emergency unlock (PIN)")
@@ -795,6 +920,15 @@ res = []; n = len(sent()); th = threading.Thread(target=permission, args=(res, "
 m = expect("touch topic", start=n)
 check("its approval is asked in its topic", m and m.get("message_thread_id") == thread_a, m)
 if m: tap("n:" + re.search(r"n:([0-9a-f]{4})", json.dumps(m))[1]); th.join(10)
+k = len(sent("editMessageText")); tap("l:open:top-a", message_id=881)
+e = expect(r'"message_id": 881', "editMessageText", k)
+check("a session's controls opened outside its thread say which thread to open, not 'messages go here'",
+      e and "open its thread in the list: top-a" in e["text"] and "go here" not in e["text"], e)
+k = len(sent("editMessageText"))
+push({"callback_query": {"id": f"cb{seq[0]}", "from": {"id": ME}, "data": "l:open:top-a", "message": {
+    "message_id": 882, "text": "x", "chat": {"id": ME}, "message_thread_id": thread_a, "is_topic_message": True}}})
+e = expect(r'"message_id": 882', "editMessageText", k)  # this panel, not the approval card closing just before
+check("... and inside its own thread they say to type there", e and "Type in this thread to talk to it" in e["text"], e)
 say_and_expect("/use top-b", "Active session: top-b")
 check("typing in a topic goes to that topic's session, whatever is active",
       say_and_expect("hello", r"▸ top-a</b>  Claude is not running", message_thread_id=thread_a, is_topic_message=True))
@@ -1247,6 +1381,7 @@ while time.time() - t0 < 10 and not g:
     g = next((b for b in sent() if b.get("message_thread_id") == nc and "pick one" in b.get("text", "")), None); time.sleep(0.3)
 check("... with New session and Resume buttons before anything is typed", g
       and f"t:{nc}:new" in json.dumps(g) and f"t:{nc}:resume" in json.dumps(g), g)
+check("... and it says running sessions have their own thread", g and "already running has its own thread" in g["text"], g)
 k = len(sent("editMessageText")); tap_in(f"t:{nc}:new", nc)
 check("its New session button opens the folder picker", expect("Use this folder", "editMessageText", k))
 k = len(sent("editMessageText")); tap_in(f"t:{nc}:resume", nc)

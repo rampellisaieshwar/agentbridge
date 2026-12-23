@@ -35,7 +35,8 @@ def main():
             if only not in name:
                 continue
             start = time.time()
-            r = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=1800)
+            r = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=1800,
+                               env={k: v for k, v in os.environ.items() if k != "TMUX"})  # never the server this runs in
             os.makedirs(LOGS, exist_ok=True)
             with open(os.path.join(LOGS, name[:-3] + ".log"), "w") as f:
                 f.write(r.stdout + r.stderr)

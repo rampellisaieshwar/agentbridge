@@ -23,6 +23,7 @@
   agb fix-mouse          can't select text in a session? run this (macOS, Linux)
   agb update [--check]   update AgentBridge the way it was installed, then restart the bridge
   agb autoupdate on|off  let the bridge update itself while every session is idle (default: off)
+  agb files on|off       send the files an agent makes (pictures, PDFs...) to the phone (default: on)
   agb logs               follow the bridge log
   agb token [--clear]   set the Telegram bot token (kept in the macOS Keychain /
                         Windows Credential Manager / on Linux a file only you can read)
@@ -1056,6 +1057,19 @@ def cmd_autoupdate(a):
           "Automatic updates off: the phone is told about new versions; update with agb update.")
 
 
+def cmd_files(a):
+    """agb files [on|off]: whether the files an agent makes in a turn follow its reply to the phone."""
+    if not a.mode:
+        on = config.read_config().get("SEND_FILES", "1") != "0"
+        print(f"Files the agents make are {'sent to the phone' if on else 'not sent'}. Change: agb files on|off")
+        return
+    config.write_config({"SEND_FILES": "1" if a.mode == "on" else "0"})
+    print("On: after a reply, the pictures, PDFs, documents and archives the agent made in that turn are sent "
+          "to the phone; other files it wrote are offered behind a button. Never sent: private sessions, "
+          "credential and hidden files, files over 50 MB." if a.mode == "on" else
+          "Off: no files are sent to the phone. Replies are not affected.")
+
+
 def bridge_health(timeout=3):
     """What the running bridge says about itself (GET /health on its hook port), or None."""
     import httpx
@@ -1285,6 +1299,9 @@ def main():
     au = sub.add_parser("autoupdate")  # let the bridge update itself while every session is idle
     au.add_argument("mode", nargs="?", choices=["on", "off"])
     au.set_defaults(fn=cmd_autoupdate)
+    fl = sub.add_parser("files")  # send the files an agent makes to the phone
+    fl.add_argument("mode", nargs="?", choices=["on", "off"])
+    fl.set_defaults(fn=cmd_files)
     awake = sub.add_parser("awake")  # when the bridge keeps the Mac awake
     awake.add_argument("mode", nargs="?", choices=sorted(AWAKE_MODES))
     awake.add_argument("--polkit", action="store_true", help="Linux: let the bridge block sleep (installs a polkit rule with sudo)")

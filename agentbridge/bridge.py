@@ -27,7 +27,7 @@ import time
 import httpx
 from .httpserver import App, HTTPException, JSONResponse, PlainTextResponse, Request, serve as http_serve
 
-from . import __version__, config, live, policy, tgui, update
+from . import __version__, config, live, outfiles, policy, tgui, update
 from .drivers import terminal as tmuxctl
 
 MACHINE = config.MACHINE  # what phone messages call this computer
@@ -324,7 +324,9 @@ async def greet_new_chat(client, thread):
     if kv_get("newchat_greeted") == str(thread):
         return True
     r = await tg_call(client, "sendMessage", chat_id=tg_chat(), message_thread_id=thread,
-                      disable_notification=True, text="Type your task, or pick one:",
+                      disable_notification=True,
+                      text="Start something new here. A session that is already running has its own "
+                           "thread in the list.\nType your task, or pick one:",
                       reply_markup={"inline_keyboard": [
                           [{"text": "🆕 New session", "callback_data": f"t:{thread}:new", "style": "primary"}],
                           [{"text": "↩ Resume a past one", "callback_data": f"t:{thread}:resume"}]]})
@@ -605,7 +607,62 @@ async def tg_call(client, method, **body):
         return None
 
 
+FILE_TIMEOUT = httpx.Timeout(180, connect=15)  # a 50 MB upload on a slow line
+FILE_TRIES = 3
+
+
+async def send_file(client, row):
+    """One file an agent made (kind "file": body = its path). Read only now, so what is sent is
+    what is there; a file that may not go, is gone, or that Telegram will not take is dropped
+    with one line saying where it is, and never holds up the messages behind it."""
+    owner = HEADER.match(row["caption"] or "")
+    owner = owner[1] if owner else None
+    name = row["filename"] or "file"
+
+    def give_up(why):
+        note(f"[{owner}] Could not send {name}: {why}. It is on the {MACHINE}: {row['body']}")
+        return httpx.Response(400), None
+
+    data, hidden, why = await asyncio.to_thread(outfiles.read_for_phone, row["body"], redact)
+    if data is None:
+        return give_up(why)
+    caption = (row["caption"] or "") + (" · secrets hidden" if hidden else "")
+    where = await ensure_topic(client, owner)
+    methods = [("sendDocument", "document")]
+    if outfiles.is_photo(name, len(data)):
+        methods.insert(0, ("sendPhoto", "photo"))  # refused (odd shape, not really a picture): as a file
+    try:
+        for method, field in methods:
+            for attempt in (where, {}):
+                r = await client.post(tg_url(method), timeout=FILE_TIMEOUT,
+                                      data={"chat_id": tg_chat(), "caption": caption[:1024],
+                                            **{k: str(v) for k, v in attempt.items()}},
+                                      files={field: (name, data)})
+                if not attempt or not topic_refused(r, owner):
+                    break
+            if r.status_code != 400:
+                break
+    except httpx.HTTPError:
+        if row["attempts"] + 1 >= FILE_TRIES:
+            return give_up("the upload failed")
+        raise
+    if r.status_code < 300:
+        if owner:
+            remember_message(r, owner)
+        return r, None
+    if r.status_code == 429:
+        try:
+            return r, float(r.json().get("parameters", {}).get("retry_after", 5))
+        except (ValueError, AttributeError):
+            return r, 5
+    if r.status_code in (400, 413) or row["attempts"] + 1 >= FILE_TRIES:
+        return give_up("Telegram did not take it" if r.status_code in (400, 413) else "the upload failed")
+    return r, None
+
+
 async def send_telegram(client, row):
+    if row["kind"] == "file":
+        return await send_file(client, row)
     if row["kind"] == "doc":
         owner = HEADER.match(row["caption"] or "")
         owner = owner[1] if owner else None
@@ -1147,12 +1204,23 @@ async def health(request: Request):
             "transport": TRANSPORT, "sessions": {name: name in shared for name in await asyncio.to_thread(tmuxctl.names)}}
 
 
+CITATION = re.compile(r':{1,2}codex-file-citation\{[^{}\n]*?path="([^"\n]+)"[^{}\n]*\}')
+
+
+def plain_citations(text):
+    """Codex ends a reply with :codex-file-citation{path="..." ...}; its own screen shows only the
+    file's name there, and so does the phone."""
+    return CITATION.sub(lambda m: re.split(r"[/\\]", m.group(1).rstrip("/\\"))[-1] or m.group(1), text)
+
+
 @hook_app.post("/hook")
 async def hook(request: Request):
     if not hmac.compare_digest(request.headers.get("x-ab-hook", ""), HOOK_TOKEN):
         raise HTTPException(403)
     data = await request.json()
     session, event, payload = data["session"], data["event"], data.get("payload") or {}
+    if isinstance(payload.get("last_assistant_message"), str):
+        payload["last_assistant_message"] = plain_citations(payload["last_assistant_message"])
     now = time.time()
     DB.execute("insert into sessions values(?,?,?,?) on conflict(name) do update set "
                "cwd=coalesce(excluded.cwd, cwd), last_event=excluded.last_event, last_t=excluded.last_t",
@@ -1165,6 +1233,8 @@ async def hook(request: Request):
     if tmuxctl.is_private(session):
         # Private: the phone hears nothing and decides nothing. A permission prompt simply
         # stays at the terminal (no decision = Claude asks there, as if the bridge were off).
+        if event in ("Stop", "StopFailure"):
+            made_files(session, payload, None, False)  # what it made while private never follows a later reply
         return {}
     if event == "TerminalClosed":  # from the terminal itself (agb), not from the agent
         asyncio.create_task(terminal_closed(session, payload, kv_get(f"conv:{session}")))
@@ -1182,21 +1252,25 @@ async def hook(request: Request):
         return await wait_for_approval(request, session, payload)
     if event == "PostToolUse":
         settle_at_terminal(session, payload)
+        note_made(session, payload)
         entry = WORKING.get(session)
         line = live.step(payload.get("tool_name", ""), payload.get("tool_input"))
         if entry and line:
             entry["steps"] = (entry["steps"] + [redact(line)])[-STEPS_SHOWN:]
     elif event == "Stop":
         finish_working(session)
-        if hears(session, payload):
+        began, heard = TURNS.get(session, {}).get("t"), hears(session, payload)
+        if heard:
             if TRANSPORT == "telegram":
                 say_done(session, payload.get("last_assistant_message"))
             else:
                 say_reply(session, "Done", payload.get("last_assistant_message"))
         take_turn(session)
+        made_files(session, payload, began, heard)  # after the reply, so they arrive under it
         asyncio.create_task(deliver_queued(session))
     elif event == "StopFailure":
         finish_working(session)
+        made_files(session, payload, None, False)
         if hears(session, payload):
             say(f"[{session}] Error: {payload.get('error', 'unknown')}\n"
                 f"{tail(payload.get('last_assistant_message') or '', 300)}")
@@ -1212,6 +1286,8 @@ async def hook(request: Request):
             say(f"[{session}] {payload.get('message', 'Waiting for you.')}")
     elif event == "SessionEnd":
         finish_working(session)
+        made_files(session, payload, None, False)
+        LAST_STOP.pop(session, None)
         DB.execute("delete from kv where k=?", (f"conv:{session}",))
         CONV_NAMES.pop(session, None)
         if watching(session):
@@ -1248,6 +1324,103 @@ def note_conversation(session, conversation, event):
         + "\nEnd the old copy below, or keep both.")
     for twin in twins:
         end_command(twin)
+
+
+# ---- files the agent made --------------------------------------------------------------
+# Telegram only. When a turn ends and its reply goes to the phone (a phone turn, or a watched
+# session), the files the agent made in that turn follow it: pictures, PDFs, documents, archives,
+# sound and video by themselves; anything else it wrote (code, text) behind one button. How they
+# are found and what is never sent: outfiles.py. Off with `agb files off` (SEND_FILES=0).
+
+MADE = {}         # session -> {"t": the turn's first tool call, "named": [paths], "scratch": folder}
+LAST_STOP = {}    # session -> when its last turn ended (a turn's start, when no prompt hook said)
+FILE_OFFERS = {}  # id -> {"session", "files", "t"}: files behind a "Send" button
+OFFER_TTL = 24 * 3600
+
+
+def files_on():
+    return TRANSPORT == "telegram" and config.read_config().get("SEND_FILES", "1") != "0"
+
+
+def note_made(session, payload):
+    """PostToolUse: remember what this tool call wrote, or may have (resolved against the folder
+    the agent was in at that moment)."""
+    entry = MADE.setdefault(session, {"t": time.time(), "named": [], "scratch": ""})
+    cwd = payload.get("cwd") or ""
+    entry["scratch"] = payload.get("scratchpad_dir") or entry["scratch"]
+    if len(entry["named"]) >= outfiles.MAX_NAMED:
+        return
+    try:
+        for raw in outfiles.paths_in_tool(payload.get("tool_name", ""), payload.get("tool_input")):
+            raw = os.path.expanduser(raw)
+            entry["named"].append(raw if os.path.isabs(raw) or not cwd else os.path.join(cwd, raw))
+    except Exception:
+        log.exception("reading the files of a tool call failed (%s)", session)
+
+
+def made_files(session, payload, began, heard):
+    """The turn is over. heard: its reply went to the phone, so its files go too."""
+    entry = MADE.pop(session, None) or {}
+    before, LAST_STOP[session] = LAST_STOP.get(session), time.time()
+    # collect() allows a second of slack for coarse file times; the last turn's end is exact, and
+    # nothing from before it may come along (it may have been a private turn)
+    since = began or (before + 1 if before else None) or (entry["t"] - 60 if entry else None)
+    if not heard or not since or not files_on():
+        return
+    reply = payload.get("last_assistant_message") or ""
+    named = entry.get("named", []) + outfiles.paths_in_text(reply)
+    asyncio.create_task(send_made(session, named, payload.get("cwd"), entry.get("scratch"), since, reply))
+
+
+def say_file(session, f):
+    """Queue one file for the phone; it is read when its turn in the outbox comes."""
+    DB.execute("insert into outbox(body, kind, filename, caption, created) values(?,?,?,?,?)",
+               (f["path"], "file", re.sub(r"[\x00-\x1f]", "", f["name"])[-120:] or "file",
+                redact(f"[{session}] {f['name']} · {outfiles.size_text(f['size'])}"), time.time()))
+    WAKE.set()
+
+
+async def send_made(session, named, cwd, scratch, since, reply=None):
+    try:
+        cwd = cwd or await asyncio.to_thread(tmuxctl.folder, session)
+        send, offer, too_big, left_out = await asyncio.to_thread(
+            outfiles.collect, named, [cwd, scratch], cwd, since, reply)
+        if await asyncio.to_thread(tmuxctl.is_private, session):
+            return  # made private while we looked
+    except Exception:
+        log.exception("looking for the files %s made failed", session)
+        return
+    for f in send:
+        say_file(session, f)
+    lines, buttons = [], None
+    if offer:
+        for old in [k for k, v in FILE_OFFERS.items() if time.time() - v["t"] > OFFER_TTL]:
+            FILE_OFFERS.pop(old, None)
+        offer_id = secrets.token_hex(4)
+        FILE_OFFERS[offer_id] = {"session": session, "files": offer, "t": time.time()}
+        names = ", ".join(f["name"] for f in offer[:6]) + (f" and {len(offer) - 6} more" if len(offer) > 6 else "")
+        lines.append(f"📎 {'Also changed' if send else 'Files changed'}: {names}")
+        label = "📎 Send it" if len(offer) == 1 else f"📎 Send all {len(offer)}"
+        buttons = [[{"text": label, "callback_data": f"fl:{offer_id}"}]]
+    if left_out:
+        lines.append(f"{left_out} more changed; they are on the {MACHINE}.")
+    for f in too_big:
+        lines.append(f"Too big for Telegram (over 50 MB): {f['name']} ({outfiles.size_text(f['size'])})")
+    if lines:
+        say(f"[{session}] " + "\n".join(lines), buttons=buttons, fmt="note")
+
+
+def files_tap(offer_id):
+    """The "Send" button under a list of changed files -> (toast, line for the message)."""
+    offer = FILE_OFFERS.pop(offer_id, None)
+    if not offer or time.time() - offer["t"] > OFFER_TTL:
+        return "This list is too old. Ask the agent for the file again.", None
+    if offer["session"] not in tmuxctl.shared_names():
+        return f"{offer['session']} is gone or private.", None
+    for f in offer["files"]:
+        say_file(offer["session"], f)
+    count = len(offer["files"])
+    return "Sending", f"Sending {count} file{'s' if count != 1 else ''}"
 
 
 # ---- watch mode ---------------------------------------------------------------
@@ -2078,6 +2251,7 @@ HELP = """/list  sessions
 /topics on|off  give every session its own thread in this chat
 Photos and files go to the session too: with a caption they are sent at once, without one
 they go with your next message (/send sends them alone).
+Files the agent makes come back: pictures, PDFs and documents by themselves, code behind a button.
 Voice notes (if turned on with agb voice-setup): you see what was heard, then tap Send.
 /status  active session state
 /log [n]  last n terminal lines
@@ -2932,6 +3106,13 @@ async def handle_tg_callback(client, q):
             await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
                           text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
         return
+    if action == "fl" and re.fullmatch(r"[0-9a-f]{8}", arg):
+        toast, done = files_tap(arg)
+        await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast)
+        if done and message.get("message_id"):  # the button goes: the files are sent once
+            await tg_call(client, "editMessageText", chat_id=paired, message_id=message["message_id"],
+                          text=(message.get("text", "") + f"\n\n→ {done}")[:4096])
+        return
     if action == "rs" and re.fullmatch(r"[0-9a-f]{4}", arg):
         toast = closed_tap(arg)
         await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=toast)
@@ -2991,7 +3172,13 @@ def session_view(name):
     if folder:
         lines.append(f"📂 {folder}")
     lines.append("")
-    lines.append("Your messages go here." if active else "Tap Use to send your messages here.")
+    own = thread_of(name).get("message_thread_id")
+    if own and THREAD.get() == own:
+        lines.append("Type in this thread to talk to it.")
+    elif own:  # threads are on, and this panel is shown somewhere else (the main chat, ➕ New chat)
+        lines.append(f"To talk to it, open its thread in the list: {topic_name(name)}")
+    else:
+        lines.append("Your messages go here." if active else "Tap Use to send your messages here.")
     if watching(name):
         lines.append("👁 Watching: its replies come to this chat.")
 
