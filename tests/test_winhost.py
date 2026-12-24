@@ -130,6 +130,10 @@ class HostTest(unittest.TestCase):
         winhost.set_limit(self.name, "week 96% · resets Wed 16 Dec 20:30", "high")  # beside the agent
         self.assertEqual(bar("@ab_limit"), "week 96% · resets Wed 16 Dec 20:30")
         self.assertEqual(bar("@ab_limit_level"), "high")
+        winhost.set_update(self.name, "0.4.11")  # a newer version, left of ON / OFF
+        self.assertEqual(bar("@ab_update"), "0.4.11")
+        winhost.set_update(self.name, "")
+        self.assertEqual(bar("@ab_update"), "")
         self.assertEqual(winhost.attached(self.name), 0)  # no terminal shows it
         winhost.kill(self.name)
         for _ in range(50):

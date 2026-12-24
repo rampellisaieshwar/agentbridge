@@ -79,6 +79,7 @@ jobs:
         run: |
           python -m unittest discover -v -s tests -p 'test_win*.py'
           python tests/test_outfiles.py  # which of an agent's files go to the phone: paths differ on Windows
+          python tests/test_delivery.py  # a failed send is not reported as sent; a queued message is kept
           if [ "$RUNNER_OS" = Windows ]; then
             python tests/test_policy.py WindowsPolicyTests
           else

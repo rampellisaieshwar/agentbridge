@@ -245,6 +245,11 @@ def set_limit(name, text, level="ok"):
     _request("set-option", name, "@ab_limit", text)
 
 
+def set_update(name, version):
+    """A newer AgentBridge version, shown on the bar left of ON / OFF ("" takes it away)."""
+    _request("set-option", name, "@ab_update", version or "")
+
+
 def set_conv_name(name, text):
     """The conversation's name, shown in the middle of the bar."""
     _request("set-option", name, "@ab_conv", text)

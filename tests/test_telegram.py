@@ -15,7 +15,7 @@ ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")},
        "AB_TRANSPORT": "telegram", "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "",
        "AB_TG_BASE": f"http://127.0.0.1:{API}", "AB_TG_POLL": "1", "AB_TG_ERROR_WAIT": "1", "AB_TG_AUTH_WAIT": "2", "AB_HOOK_PORT": str(HOOK),
        "AB_WORK_TICK": "0.5", "AB_WORK_GRACE": "4",  # working indicator: fast for the test
-       "AB_TG_TOPICS_DEFAULT": "0", "AB_TG_NEWCHAT_QUIET": "1",  # threads are on by default; the tests turn them on where they mean to
+       "AB_BAR_UPDATE_EVERY": "2",  # the bars learn of a newer version: fast for the test
        "AB_CLOSE_WAIT": "3",  # a closed terminal: how long the bridge waits for the session to end
        # updates: the fake API also plays PyPI; "updating" runs a script; the new version is a script too
        "AB_PYPI_URL": "http://127.0.0.1:18799/pypi/agentbridge-tg/json", "AB_UPDATE_FIRST": "1",
@@ -36,7 +36,7 @@ LOCK = threading.Lock()
 UPDATES, CALLS, FAIL_NEXT, RESULTS = [], [], [], []
 FAIL_DELETE = []  # status codes for the next deleteMessage calls
 EDITED = {}
-DEAD_TOPICS = set()  # topics the fake Telegram says no longer exist
+GETME, FAIL_SETTINGS = {}, [False]  # what getMe says about the bot; setMySettings refused
 DOWN, BADAUTH = [False], [False]
 PYPI = [__import__("agentbridge").__version__]  # what the fake PyPI says is the newest version
 FILES = {}
@@ -83,12 +83,10 @@ class Api(http.server.BaseHTTPRequestHandler):
                 return self.reply(400, {"ok": False, "error_code": 400,
                                         "description": "Bad Request: message is not modified"})
             CALLS.append((method, body))
-            if method == "createForumTopic":
-                seq[0] += 1
-                return self.reply(200, {"ok": True, "result": {"message_thread_id": 9000 + len(CALLS), "name": body["name"]}})
-            if body.get("message_thread_id") in DEAD_TOPICS:
-                CALLS.pop()
-                return self.reply(400, {"ok": False, "error_code": 400, "description": "Bad Request: message thread not found"})
+            if method == "getMe":
+                return self.reply(200, {"ok": True, "result": {"id": 1, "is_bot": True, **GETME}})
+            if method == "setMySettings" and FAIL_SETTINGS[0]:
+                return self.reply(400, {"ok": False, "error_code": 400, "description": "Bad Request: not allowed"})
             if method == "editMessageText":
                 EDITED[body.get("message_id")] = body.get("text")
         self.reply(200, {"ok": True, "result": {"message_id": len(CALLS)}})
@@ -203,8 +201,8 @@ n = len(sent()); tap("help:all")
 check("All commands shows the full list", expect("/unlock", start=n))
 check("/help all too", say_and_expect("/help all", "/watching"))
 cmds = sent("setMyCommands")[-1]["commands"]
-check("command menu has the everyday commands, topics included",
-      [c["command"] for c in cmds] == ["list", "new", "resume", "stop", "log", "topics", "help"], cmds)
+check("command menu has the everyday commands (no /topics: threads are gone)",
+      [c["command"] for c in cmds] == ["list", "new", "resume", "stop", "log", "help"], cmds)
 check("/list@BotName handled", say_and_expect("/list@MyBot", "No sessions"))
 check("stale message refused", say_and_expect("/help", "Ignored 1 message older than 5", age=900))
 n = len(sent())
@@ -889,75 +887,37 @@ claude_pane(CODEX_IDLE, "codex"); n = len(sent()); msg("codex task"); typed()
 check("Codex gets the working line too", expect("Codex is working", start=n))
 subprocess.run(["tmux", "kill-session", "-t", "=ab-img"], env=ENV, capture_output=True)
 
-print("--- one topic per session")
-check("topics are off until asked for", say_and_expect("/topics", "Topics are off") and not sent("createForumTopic"))
-for nm in ("top-a",):
+print("--- one chat: no threads")
+for nm in ("top-a", "top-b"):
     subprocess.run(["tmux", "new-session", "-d", "-s", "ab-" + nm, "sleep 300"], env=ENV)
-n = len(sent())
-check("/topics on", say_and_expect("/topics on", "Topics are on")
-      and [b for b in sent("setMySettings") if b.get("has_topics_enabled") is True]
-      and [b for b in sent("setMySettings") if b.get("allows_users_to_create_topics") is False])
-m = expect("Type here to talk to this session", start=n)
-check("a session that is already running gets its thread at once", m and m.get("message_thread_id")
-      and [b["name"] for b in sent("createForumTopic") if b["name"] != "➕ New chat"] == ["top-a"], m)
-subprocess.run(["tmux", "new-session", "-d", "-s", "ab-top-b", "sleep 300"], env=ENV)
 os.makedirs(RUN + "/turns", exist_ok=True)
 def stop_in(name, text):
     open(RUN + "/turns/" + name, "w").write("remote"); hook_as(name, "Stop", {"last_assistant_message": text})
-n = len(sent()); stop_in("top-a", "TOPIC-REPLY-A")
-m = expect("TOPIC-REPLY-A", start=n)
-made = [b["name"] for b in sent("createForumTopic") if b["name"] != "➕ New chat"]
-check("a session's first message makes its topic and goes into it", m and m.get("message_thread_id") and made == ["top-a"], (m, made))
-thread_a = (m or {}).get("message_thread_id")
-n = len(sent()); stop_in("top-a", "TOPIC-REPLY-A2")
-m = expect("TOPIC-REPLY-A2", start=n)
-check("the next one reuses it", m and m.get("message_thread_id") == thread_a
-      and [b["name"] for b in sent("createForumTopic") if b["name"] != "➕ New chat"] == ["top-a"], m)
-n = len(sent()); stop_in("top-b", "TOPIC-REPLY-B")
-m = expect("TOPIC-REPLY-B", start=n)
-check("another session gets another topic", m and m.get("message_thread_id") not in (None, thread_a), m)
-res = []; n = len(sent()); th = threading.Thread(target=permission, args=(res, "touch topic", "top-a")); th.start()
-m = expect("touch topic", start=n)
-check("its approval is asked in its topic", m and m.get("message_thread_id") == thread_a, m)
-if m: tap("n:" + re.search(r"n:([0-9a-f]{4})", json.dumps(m))[1]); th.join(10)
-k = len(sent("editMessageText")); tap("l:open:top-a", message_id=881)
-e = expect(r'"message_id": 881', "editMessageText", k)
-check("a session's controls opened outside its thread say which thread to open, not 'messages go here'",
-      e and "open its thread in the list: top-a" in e["text"] and "go here" not in e["text"], e)
-k = len(sent("editMessageText"))
-push({"callback_query": {"id": f"cb{seq[0]}", "from": {"id": ME}, "data": "l:open:top-a", "message": {
-    "message_id": 882, "text": "x", "chat": {"id": ME}, "message_thread_id": thread_a, "is_topic_message": True}}})
-e = expect(r'"message_id": 882', "editMessageText", k)  # this panel, not the approval card closing just before
-check("... and inside its own thread they say to type there", e and "Type in this thread to talk to it" in e["text"], e)
+check("/topics says the threads were removed", say_and_expect("/topics on", "Threads were removed"))
+n = len(sent()); stop_in("top-a", "ONE-CHAT-A")
+m = expect("ONE-CHAT-A", start=n)
+check("a session's reply comes to the one chat", m and "message_thread_id" not in m, m)
+check("... with no Menu button under it (that was for threads)", m and "menu:-" not in json.dumps(m), m)
 say_and_expect("/use top-b", "Active session: top-b")
-check("typing in a topic goes to that topic's session, whatever is active",
-      say_and_expect("hello", r"▸ top-a</b>  Claude is not running", message_thread_id=thread_a, is_topic_message=True))
-n = len(sent()); msg("/help")
-m = expect("Just type", start=n)
-check("messages about no session stay in the main chat", m and "message_thread_id" not in m, m)
+m = say_and_expect("hello", r"▸ top-b</b>  Claude is not running", message_thread_id=4242, is_topic_message=True)
+check("typed inside a thread left over in Telegram: goes to the active session, answered in the one chat",
+      m and "message_thread_id" not in m, m)
+k = len(sent("editMessageText")); tap("l:open:top-b", message_id=881)
+e = expect(r'"message_id": 881', "editMessageText", k)
+check("a session's controls say where messages go, nothing about threads",
+      e and "Your messages go here" in e["text"] and "thread" not in e["text"], e)
 n = len(sent())
-msg(None, message_thread_id=thread_a, is_topic_message=True, forum_topic_created={"name": "top-a"})
-msg(None, message_thread_id=thread_a, is_topic_message=True, forum_topic_edited={"name": "top-a"})
+msg(None, message_thread_id=4242, is_topic_message=True, forum_topic_created={"name": "top-a"})
+msg(None, message_thread_id=4242, is_topic_message=True, forum_topic_edited={"name": "top-a"})
 msg(None, pinned_message={"message_id": 1}); time.sleep(2)
-extra = [b for b in sent()[n:] if "pick one" not in b.get("text", "")]  # New chat re-posts itself; that is no answer
-check("Telegram's own thread and pin notices are not answered", not extra, extra)
-k = len(sent("deleteForumTopic"))
-check("a command that Telegram made a thread of still runs", say_and_expect("/help", "Just type", message_thread_id=55501, is_topic_message=True))
-d = expect("55501", "deleteForumTopic", k)
-check("... and that loose thread is removed", d and d["message_thread_id"] == 55501, sent("deleteForumTopic")[k:])
-k = len(sent("deleteForumTopic")); say_and_expect("/status", "top-a", message_thread_id=thread_a, is_topic_message=True); time.sleep(1)
-check("a command in a session's own thread never removes it", len(sent("deleteForumTopic")) == k, sent("deleteForumTopic")[k:])
-DEAD_TOPICS.add(thread_a)
-n = len(sent()); stop_in("top-a", "TOPIC-REPLY-A3")
-m = expect("TOPIC-REPLY-A3", start=n)
-check("a topic deleted in Telegram: the reply still arrives, in the main chat", m and "message_thread_id" not in m, m)
-n = len(sent()); stop_in("top-a", "TOPIC-REPLY-A4")
-m = expect("TOPIC-REPLY-A4", start=n)
-check("... and a new topic is made for the next one", m and m.get("message_thread_id") not in (None, thread_a), m)
-check("/topics off", say_and_expect("/topics off", "Topics are off"))
-n = len(sent()); stop_in("top-b", "TOPIC-REPLY-B2")
-m = expect("TOPIC-REPLY-B2", start=n)
-check("off again: everything in the main chat", m and "message_thread_id" not in m, m)
+check("Telegram's own thread and pin notices are not answered", not sent()[n:], sent()[n:])
+for data in ("t:66603:new", "t:66603:resume", "menu:-", "tp:on"):
+    k = len(sent("answerCallbackQuery")); n = len(sent()); tap(data)
+    check(f"an old thread button ({data}) only says threads were removed",
+          expect("Threads were removed", "answerCallbackQuery", k) and not expect(".", start=n, secs=1))
+check("no thread is ever made, renamed or deleted, and Telegram's thread setting is left alone",
+      not sent("createForumTopic") and not sent("editForumTopic") and not sent("deleteForumTopic") and not sent("setMySettings"),
+      (sent("createForumTopic"), sent("deleteForumTopic"), sent("setMySettings")))
 for nm in ("top-a", "top-b"):
     subprocess.run(["tmux", "kill-session", "-t", "=ab-" + nm], env=ENV, capture_output=True)
 
@@ -1284,82 +1244,8 @@ if ap:
     k = len(sent("editMessageText")); tap(f"f:{ap[1]}:here", message_id=87)
     check("📂 This folder only switches back", expect(r"conversations here \(4\)", "editMessageText", k))
 shutil.rmtree(OHIST, ignore_errors=True)
-print("--- New Chat: a new thread becomes a session")
-def in_thread(text, thread): msg(text, message_thread_id=thread, is_topic_message=True)
-def tap_in(data, thread, message_id=1):
-    push({"callback_query": {"id": f"cb{seq[0]}", "from": {"id": ME}, "data": data,
-          "message": {"message_id": message_id, "message_thread_id": thread, "text": "x", "chat": {"id": ME}}}})
-m = say_and_expect("/topics", "Topics are off")
-check("/topics shows On and Off buttons, a tick on the current one", m and
-      [b["text"] for b in m["reply_markup"]["inline_keyboard"][0]] == ["On", "✓ Off"], m)
-n = len(sent()); tap("tp:on")
-check("the On button turns them on", expect("Topics are on", start=n)); time.sleep(2)
+print("--- a PIN message that Telegram will not delete")
 NT = OUT + "/newthread"; os.makedirs(NT, exist_ok=True)
-n = len(sent()); in_thread("fix the login bug", 66601)
-m = expect("Where should this go", start=n)
-check("first message in a new thread: asked where it should go, inside that thread", m
-      and m.get("message_thread_id") == 66601 and "t:66601:new" in json.dumps(m) and "t:66601:resume" in json.dumps(m)
-      and "fix the login bug" in m["text"], m)
-k = len(sent("editMessageText")); tap_in("t:66601:new", 66601)
-check("New session opens the folder picker in place", expect("Use this folder", "editMessageText", k))
-k = len(sent("deleteForumTopic")); n = len(sent()); in_thread(f"/new {NT} claude", 66601)
-m = expect("Send your PIN", start=n)
-check("the PIN is asked inside the thread", m and m.get("message_thread_id") == 66601, m)
-check("... and the thread is not thrown away by the command", len(sent("deleteForumTopic")) == k)
-if os.path.exists(T + "/new-keys.txt"): os.remove(T + "/new-keys.txt")
-in_thread("4826", 66601)
-trust = expect("trust this folder", start=n, secs=15)
-check("the trust question is asked inside the thread too", trust and trust.get("message_thread_id") == 66601, trust)
-tap_in("e:newthread", 66601)
-t0 = time.time(); got = ""
-while time.time() - t0 < 25 and "fix the login bug" not in got:
-    time.sleep(0.3)
-    got = open(T + "/new-keys.txt", errors="replace").read() if os.path.exists(T + "/new-keys.txt") else ""
-check("once the agent is ready, that first message is its first task", "fix the login bug" in got, got)
-n = len(sent()); in_thread("/list", 66601)
-m = expect("l:open:newthread", start=n)
-check("/list typed in a session's thread is answered in that thread", m and m.get("message_thread_id") == 66601, m)
-open(RUN + "/turns/newthread", "w").write("remote"); n = len(sent())
-hook_as("newthread", "Stop", {"last_assistant_message": "THREAD-REPLY"})
-m = expect("THREAD-REPLY", start=n)
-check("a reply in a thread carries a Menu button", m and m.get("message_thread_id") == 66601
-      and "menu:-" in json.dumps(m.get("reply_markup")), m)
-n = len(sent()); tap_in("menu:-", 66601)
-m = expect("l:log:newthread", start=n)
-check("Menu opens that session's controls, in the thread", m and m.get("message_thread_id") == 66601
-      and "l:end:newthread" in json.dumps(m), m)
-check("the session took that thread: no second thread was made",
-      not [b for b in sent("createForumTopic") if "newthread" in b["name"]])
-check("... and the thread is named after the session", expect(r'"name": "newthread', "editMessageText", secs=0.1)
-      or expect("newthread", "editForumTopic", secs=8), sent("editForumTopic"))
-k = len(sent("deleteForumTopic")); in_thread("and also this", 66602)
-expect("and also this")
-if os.path.exists(T + "/new-keys.txt"): before = open(T + "/new-keys.txt", errors="replace").read()
-tap_in("t:66602:s:newthread", 66602)
-t0 = time.time(); got = ""
-while time.time() - t0 < 15 and "and also this" not in got:
-    time.sleep(0.3)
-    got = open(T + "/new-keys.txt", errors="replace").read() if os.path.exists(T + "/new-keys.txt") else ""
-check("Send to a running session: the message goes there", "and also this" in got, got)
-check("... and the extra thread is removed", expect("66602", "deleteForumTopic", k))
-k = len(sent("deleteForumTopic")); in_thread("never mind", 66603); expect("never mind")
-tap_in("t:66603:cancel", 66603)
-check("Cancel removes the thread", expect("66603", "deleteForumTopic", k))
-k = len(sent("answerCallbackQuery")); tap_in("t:66603:new", 66603)
-check("its old buttons say so", expect("out of date", "answerCallbackQuery", k))
-time.sleep(4)  # let any re-post of the New chat buttons settle
-def greetings():
-    return [b for b in sent() if "pick one" in b.get("text", "")]
-n = len(greetings()); k = len(sent("deleteMessage"))
-open(RUN + "/turns/newthread", "w").write("remote"); hook_as("newthread", "Stop", {"last_assistant_message": "BUMP-REPLY"})
-expect("BUMP-REPLY")
-t0 = time.time()
-while time.time() - t0 < 12 and len(greetings()) == n: time.sleep(0.3)
-check("after a session posts in its thread, New chat is posted again so it stays on top",
-      len(greetings()) == n + 1 and greetings()[-1].get("disable_notification") is True, greetings()[n:])
-check("... and the previous buttons are removed", expect(".", "deleteMessage", k))
-time.sleep(4)
-check("... once, not in a loop", len(greetings()) == n + 1, greetings()[n:])
 n = len(sent()); msg(f"/new {NT} claude"); expect("Send your PIN", start=n)
 FAIL_DELETE[:] = [400, 400]; k = len(sent("deleteMessage")); n = len(sent()); msg("0000")
 check("a PIN message Telegram refuses to delete is tried again until it is gone", expect(".", "deleteMessage", k, secs=12)
@@ -1368,58 +1254,38 @@ n = len(sent()); msg(f"/new {NT} claude"); expect("Send your PIN", start=n)
 FAIL_DELETE[:] = [400, 400, 400]; n = len(sent()); msg("0000")
 check("if it can never be deleted, the person is told to delete it", expect("could not delete your PIN message.*not now", start=n, secs=15))
 _db = _sql.connect(T + "/tg.db"); _db.execute("delete from kv where k in ('pin_paused_until','pin_fails','pin_disabled')"); _db.commit(); _db.close()
-def new_chat_id(not_this=None, secs=10):
-    t0 = time.time()
-    while time.time() - t0 < secs:
-        d = _sql.connect(T + "/tg.db"); row = d.execute("select v from kv where k='newchat_thread'").fetchone(); d.close()
-        if row and row[0] and int(row[0]) != not_this: return int(row[0])
-        time.sleep(0.3)
-nc = new_chat_id()
-check("an empty ➕ New chat thread is waiting", nc and [b for b in sent("createForumTopic") if b["name"] == "➕ New chat"])
-t0 = time.time(); g = None
-while time.time() - t0 < 10 and not g:
-    g = next((b for b in sent() if b.get("message_thread_id") == nc and "pick one" in b.get("text", "")), None); time.sleep(0.3)
-check("... with New session and Resume buttons before anything is typed", g
-      and f"t:{nc}:new" in json.dumps(g) and f"t:{nc}:resume" in json.dumps(g), g)
-check("... and it says running sessions have their own thread", g and "already running has its own thread" in g["text"], g)
-k = len(sent("editMessageText")); tap_in(f"t:{nc}:new", nc)
-check("its New session button opens the folder picker", expect("Use this folder", "editMessageText", k))
-k = len(sent("editMessageText")); tap_in(f"t:{nc}:resume", nc)
-check("its Resume button opens the past conversations", expect("conversation", "editMessageText", k))
-before = len([b for b in sent() if "pick one" in b.get("text", "")]); time.sleep(3)
-check("the buttons are not posted again while nothing happens",
-      len([b for b in sent() if "pick one" in b.get("text", "")]) == before)
-n = len(sent()); k = len(sent("editForumTopic")); in_thread("train the small model", nc)
-m = expect("Where should this go", start=n)
-check("typing in ➕ New chat asks where it should go, in that thread", m and m.get("message_thread_id") == nc, m)
-check("... the thread is named after the message", expect("train the small model", "editForumTopic", k))
-nc2 = new_chat_id(not_this=nc)
-check("... and a fresh empty ➕ New chat appears", nc2 and nc2 != nc, (nc, nc2))
-k = len(sent("deleteForumTopic")); tap_in(f"t:{nc}:cancel", nc)
-check("cancelling removes the used one, not the fresh one", expect(str(nc), "deleteForumTopic", k)
-      and new_chat_id() == nc2)
-k = len(sent("deleteForumTopic")); n = len(sent()); in_thread(f"/new {NT} claude", nc2)
-m = expect("Send your PIN", start=n)
-check("a command typed in ➕ New chat is answered there and does not remove it", m
-      and m.get("message_thread_id") == nc2 and len(sent("deleteForumTopic")) == k, m)
-in_thread("0000", nc2); expect("Nothing was started", start=n)
-k = len(sent("deleteForumTopic")); say_and_expect("/topics off", "Topics are off")
-check("/topics off takes the empty thread away", expect(str(nc2), "deleteForumTopic", k))
-subprocess.run(["tmux", "kill-session", "-t", "=ab-newthread"], env=ENV, capture_output=True)
-
-print("--- threads are on by default")
-def kv_clear(*keys):
-    d = _sql.connect(T + "/tg.db"); d.executemany("delete from kv where k=?", [(x,) for x in keys]); d.commit(); d.close()
-P.terminate(); P.wait(); kv_clear("topics", "topics_setup")
-ENV["AB_TG_TOPICS_DEFAULT"] = "1"; n = len(sent()); k = len(sent("setMySettings")); P = bridge()
-check("a fresh bridge switches threads on by itself, and says so once", expect("every session now has its own thread", start=n, secs=15)
-      and [b for b in sent("setMySettings")[k:] if b.get("has_topics_enabled") is True])
-check("/topics off still wins", say_and_expect("/topics off", "Topics are off"))
-P.terminate(); P.wait(); kv_clear("topics_setup"); n = len(sent()); k = len(sent("setMySettings")); P = bridge(); time.sleep(4)
-check("... also after a restart", not expect("every session now has its own thread", start=n, secs=1)
-      and not [b for b in sent("setMySettings")[k:] if b.get("has_topics_enabled") is True])
-ENV["AB_TG_TOPICS_DEFAULT"] = "0"
-P.terminate(); P.wait(); P = bridge()
+print("--- upgrade from a version with threads (0.4.8 to 0.4.10): switched off, once")
+def restart_with(getme=None, fail_settings=False, **kv):
+    global P
+    P.terminate(); P.wait()
+    d = _sql.connect(T + "/tg.db"); d.execute("delete from kv where k='threads_off'")
+    d.execute("create table if not exists topics(session text primary key, thread integer, name text)")
+    d.execute("insert or replace into topics values('old-one', 4242, 'old-one')")
+    for key, value in kv.items(): d.execute("insert or replace into kv values(?,?)", (key, value))
+    d.commit(); d.close()
+    GETME.clear(); GETME.update(getme or {}); FAIL_SETTINGS[0] = fail_settings
+    P = bridge()
+n = len(sent()); k = len(sent("setMySettings")); j = len(sent("deleteForumTopic"))
+restart_with(getme={"has_topics_enabled": True}, topics="1", topics_setup="2", newchat_thread="777")
+check("the bridge says the threads are gone", expect("threads are gone, this is one chat again", start=n, secs=15))
+check("... and switches Telegram's threaded mode off", [b for b in sent("setMySettings")[k:] if b.get("has_topics_enabled") is False]
+      and not [b for b in sent("setMySettings")[k:] if b.get("has_topics_enabled")], sent("setMySettings")[k:])
+check("the empty ➕ New chat thread is removed, no session's thread is (its messages would go with it)",
+      [b["message_thread_id"] for b in sent("deleteForumTopic")[j:]] == [777], sent("deleteForumTopic")[j:])
+d = _sql.connect(T + "/tg.db")
+left = d.execute("select k from kv where k in ('topics','topics_setup','newchat_thread','newchat_greeted','newchat_msg')").fetchall()
+table = d.execute("select 1 from sqlite_master where name='topics'").fetchall(); d.close()
+check("nothing about threads is kept", not left and not table, (left, table))
+check("a reply after that comes with no thread", (lambda m: m and "message_thread_id" not in m)(say_and_expect("/help", "Just type")))
+n = len(sent()); k = len(sent("setMySettings")); P.terminate(); P.wait(); P = bridge(); time.sleep(4)
+check("... once: not again after a restart", not expect("threads are gone", start=n, secs=1) and not sent("setMySettings")[k:])
+n = len(sent()); restart_with(getme={"has_topics_enabled": True}, fail_settings=True, topics="1")
+check("Telegram refuses to switch them off: the person is told where to do it", expect("@BotFather.*turn off Threaded Mode", start=n, secs=15))
+n = len(sent()); k = len(sent("setMySettings")); restart_with()
+time.sleep(4)
+check("a bot that never had threads: nothing is said, nothing is switched",
+      not expect("hread", start=n, secs=1) and not sent("setMySettings")[k:], sent()[n:])
+GETME.clear(); FAIL_SETTINGS[0] = False
 
 print("--- /end and /exit from the phone")
 def alive(name): return subprocess.run(["tmux", "has-session", "-t", f"=ab-{name}"], env=ENV, capture_output=True).returncode == 0
@@ -1573,10 +1439,25 @@ os.makedirs(T + "/bin", exist_ok=True)
 open(T + "/bin/new-version", "w").write("#!/bin/sh\necho agentbridge 0.9.0\n"); os.chmod(T + "/bin/new-version", 0o755)
 n = len(sent()); time.sleep(3)
 check("same version on PyPI: nothing said", not expect("is available", start=n, secs=1))
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-barupd", "sleep 300"], env=ENV)
 PYPI[0] = "0.9.0"
 m = expect(r"AgentBridge 0\.9\.0 is available", start=n, secs=8)
 check("newer on PyPI: phone told, with what's new and Update now",
       m and "releases/tag/v0.9.0" in m["text"] and "upd:0.9.0" in json.dumps(m.get("reply_markup")), m)
+def bars_update():
+    names = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], env=ENV, capture_output=True, text=True).stdout.split()
+    return [subprocess.run(["tmux", "show-options", "-qv", "-t", f"={n}:", "@ab_update"], env=ENV, capture_output=True, text=True).stdout
+            for n in names if n.startswith("ab-")]
+def bars_say(secs=8):
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        if bars_update() and all("update 0.9.0" in b for b in bars_update()): return True
+        time.sleep(0.3)
+check("... and the bar of every session shows it", bars_say(), bars_update())
+subprocess.run(["tmux", "new-session", "-d", "-s", "ab-barupd2", "sleep 300"], env=ENV)
+check("... a session started later gets it too", bars_say() and len(bars_update()) == 2, bars_update())
+for nm in ("barupd", "barupd2"):
+    subprocess.run(["tmux", "kill-session", "-t", "=ab-" + nm], env=ENV, capture_output=True)
 check("what's new: up to 3 short points from the release notes, then the link",
       m and "• Faster start\n• Doctor\n• third\nMore: " in m["text"] and "fourth" not in m["text"], m)
 time.sleep(4.5)

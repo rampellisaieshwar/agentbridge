@@ -124,6 +124,27 @@ check("agy permission prompt: command read off the screen", tmuxctl.agy_prompt("
       tmuxctl.agy_prompt("sagyprompt2"))
 check("agy idle screen: no prompt", tmuxctl.agy_prompt("sagyidle") is None)
 check("mode for agy read from footer", tmuxctl.mode("sagyidle") == "auto", tmuxctl.mode("sagyidle"))
+# Claude's own installer: ~/.local/bin/claude is a link to a file named by its version, and tmux on
+# macOS then says the pane runs "2.1.358". It is still Claude: messages must go through.
+os.makedirs(os.path.join(bindir, "versions"))
+shutil.copy(os.path.join(bindir, "codex"), os.path.join(bindir, "versions", "2.1.358"), follow_symlinks=False)
+os.symlink(os.path.join(bindir, "versions", "2.1.358"), os.path.join(bindir, "claude"))
+f = os.path.join(bindir, "claude-idle.txt"); open(f, "w").write("─" * 40 + "\n❯ \n" + "─" * 40 + "\n  ? for shortcuts\n")
+for sess, program in (("ab-snative", f"{bindir}/claude {SLEEP_ARGS}"), ("ab-sbare", "cat")):
+    # set -m as cli.hold_on_error does: the agent is the pane's foreground program, sh waits behind it
+    subprocess.run(["tmux", "new-session", "-d", "-s", sess, "-x", "120", "-y", "20",
+                    f"clear; cat {f}; set -m; {program}"])
+time.sleep(0.6)
+named = subprocess.run(["tmux", "display-message", "-p", "-t", "=ab-snative:", "#{pane_current_command}"],
+                       capture_output=True, text=True).stdout.strip()
+got = tmuxctl.state("snative")
+check("claude from its own installer (a link to versions/2.1.358) is seen as claude, not a shell",
+      got == "idle", f"got {got}; tmux names the pane {named!r}; foreground {tmuxctl.foreground('snative')}")
+if sys.platform == "darwin":
+    check("... the case is real here: tmux names that pane by the version file", named == "2.1.358", named)
+got = tmuxctl.state("sbare")
+check("another program in a pane that only looks like Claude's screen is still a shell", got == "shell",
+      f"got {got}; foreground {tmuxctl.foreground('sbare')}")
 tmuxctl.style_session("scodexidle", True)
 bar = subprocess.run(["tmux", "show-options", "-v", "-t", "=ab-scodexidle:", "status-left"], capture_output=True, text=True).stdout
 check("bar shows the session's folder, then its agent (not its ab- name)",

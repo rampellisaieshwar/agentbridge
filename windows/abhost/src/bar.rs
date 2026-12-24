@@ -21,6 +21,8 @@ pub struct Status {
     /// the agent's weekly limit ("week 96% · resets Wed 16 Dec 20:30") and ok / warn / high
     pub limit: String,
     pub limit_level: String,
+    /// a newer AgentBridge version ("0.4.11"); empty when this one is the latest
+    pub update: String,
     pub on: bool,
     pub private: bool,
 }
@@ -70,6 +72,7 @@ const NAME: &str = "48;2;43;57;71;38;2;231;237;243";
 const GREEN: &str = "48;2;108;191;132;38;2;11;26;16;1";
 const RED: &str = "48;2;217;83;79;38;2;255;255;255;1";
 // the weekly limit beside the agent: grey, amber from 75% used, red from 90%
+const UPDATE: &str = "48;2;240;180;41;38;2;27;19;0;1";
 const LIMIT_OK: &str = "48;2;27;37;48;38;2;135;150;165";
 const LIMIT_WARN: &str = "48;2;27;37;48;38;2;240;180;41";
 const LIMIT_HIGH: &str = "48;2;27;37;48;38;2;255;107;107;1";
@@ -225,7 +228,25 @@ impl Bar {
                 if s.private { RED } else { GREEN },
             ),
         ];
-        let right: u16 = switches.iter().map(|(_, label, _)| width(label) + 1).sum();
+        let switches_width: u16 = switches.iter().map(|(_, label, _)| width(label) + 1).sum();
+        // a newer version, left of the switches; a narrow window keeps its room for the name
+        let update = if s.update.is_empty() {
+            String::new()
+        } else {
+            format!(" ↑ update {} ", s.update)
+        };
+        let update = if usize::from(self.cols) >= usize::from(switches_width) + update.width() + 31
+        {
+            update
+        } else {
+            String::new()
+        };
+        let update_width = if update.is_empty() {
+            0
+        } else {
+            width(&update) + 1
+        };
+        let right = switches_width + update_width;
         let mut parts = Vec::new();
         let short = self.name.strip_prefix("ab-").unwrap_or(&self.name);
         let folder = folder_name(&s.folder).unwrap_or(short);
@@ -269,6 +290,10 @@ impl Bar {
             parts.push((start, middle, NAME, None));
         }
         let mut x = self.cols.saturating_sub(right);
+        if !update.is_empty() {
+            parts.push((x, update, UPDATE, None));
+            x += update_width;
+        }
         for (action, label, style) in switches {
             if x + width(label) <= self.cols {
                 parts.push((x, label.to_owned(), style, Some(action)));
@@ -362,6 +387,7 @@ mod tests {
             title: String::new(),
             limit: String::new(),
             limit_level: String::new(),
+            update: String::new(),
             on: true,
             private: false,
         };
@@ -511,6 +537,7 @@ mod tests {
             title: String::new(),
             limit: String::new(),
             limit_level: String::new(),
+            update: String::new(),
             on: true,
             private: false,
         };
@@ -518,6 +545,36 @@ mod tests {
         assert!(!after_click(&s, "off").unwrap().on);
         assert!(after_click(&s, "private").unwrap().private);
         assert_eq!(after_click(&s, "x"), None);
+    }
+
+    #[test]
+    fn a_newer_version_is_shown_left_of_the_switches() {
+        let mut bar = Bar::new("ab-demo", 80, 20);
+        let before = bar.parts();
+        bar.status.update = "0.4.11".into();
+        let parts = bar.parts();
+        let update = parts.iter().find(|part| part.1.contains("update")).unwrap();
+        assert_eq!(
+            (update.1.as_str(), update.2, update.3),
+            (" ↑ update 0.4.11 ", UPDATE, None)
+        );
+        let on = parts.iter().find(|part| part.3 == Some("on")).unwrap();
+        assert_eq!(update.0 + update.1.width() as u16 + 1, on.0);
+        // the switches stay where they were
+        let place = |parts: &[(u16, String, &str, Option<&str>)], action| {
+            parts
+                .iter()
+                .find(|part| part.3 == Some(action))
+                .map(|part| part.0)
+        };
+        for action in ["on", "off", "private"] {
+            assert_eq!(place(&before, action), place(&parts, action));
+        }
+        // too narrow: the name keeps its room, the update is left out
+        let mut narrow = Bar::new("ab-demo", 50, 20);
+        narrow.status.update = "0.4.11".into();
+        assert!(!narrow.parts().iter().any(|part| part.1.contains("update")));
+        assert!(narrow.parts().iter().any(|part| part.3 == Some("private")));
     }
 
     #[test]

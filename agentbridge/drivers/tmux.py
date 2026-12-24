@@ -89,6 +89,19 @@ def set_limit(name, text, level="ok"):
     tmux("set-option", "-t", pane(name), "@ab_limit", f"#[{style}]{text.replace('#', '##')} #[{BAR}]")
 
 
+UPDATE = "bg=#f0b429,fg=#1b1300,bold"  # amber: a newer AgentBridge is out
+
+
+def set_update(name, version):
+    """A newer AgentBridge version, shown on the bar left of ON / OFF ("" takes it away). A click on
+    it says how to update."""
+    if version:
+        tmux("set-option", "-t", pane(name), "@ab_update",
+             f"#[range=user|update]#[{UPDATE}] ↑ update {version.replace('#', '##')} #[norange {BAR}] ")
+    else:
+        tmux("set-option", "-u", "-t", pane(name), "@ab_update")
+
+
 def set_conv_name(name, text):
     """The conversation's name, shown in the middle of the bar. A # is doubled: tmux would read
     #[...] in it as a style."""
@@ -115,6 +128,26 @@ def process_name(command):
     return command[:-4] if command.lower().endswith(".exe") else command
 
 
+def foreground(name):
+    """The programs in front in the pane, by the name they were started with. Claude's own installer
+    links ~/.local/bin/claude to a file named by its version (versions/2.1.358), and tmux on macOS
+    then says the pane runs "2.1.358"; ps still knows it was started as claude."""
+    tty = tmux("display-message", "-p", "-t", pane(name), "#{pane_tty}").stdout.strip()
+    if not tty:
+        return set()
+    try:
+        out = subprocess.run(["ps", "-t", tty.removeprefix("/dev/"), "-o", "stat=", "-o", "comm="],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    found = set()
+    for line in out.splitlines():
+        stat, _, started_as = line.strip().partition(" ")
+        if "+" in stat:  # in the terminal's foreground
+            found.add(process_name(started_as))
+    return found
+
+
 def state(name):
     """gone, shell, busy, prompt, idle or unknown. Only idle may receive text."""
     if not alive(name):
@@ -122,7 +155,7 @@ def state(name):
     spec_name = agent(name)
     spec = AGENTS[spec_name]
     command = tmux("display-message", "-p", "-t", pane(name), "#{pane_current_command}").stdout
-    if process_name(command) not in spec["process"]:
+    if process_name(command) not in spec["process"] and not foreground(name) & set(spec["process"]):
         return "shell"
     return screen_state(_lines(capture(name)), spec_name)
 
@@ -160,20 +193,30 @@ def agy_answer(name, allow):
     return True
 
 
+def keys(name, *args):
+    """Type into the pane. tmux refusing (the session just ended, the server is gone) is an error:
+    the caller must not go on as if the keys went in."""
+    r = tmux("send-keys", "-t", pane(name), *args)
+    if r.returncode != 0:
+        raise OSError(f"tmux did not take the keys: {(r.stderr or '').strip()[:200] or r.returncode}")
+
+
 def clear_input(name):
     """Esc can put an interrupted prompt back in the box, and new text would join it.
     Ctrl+U removes one visual line at a time."""
     for _ in range(input_lines(name) + 1):
-        tmux("send-keys", "-t", pane(name), "C-u")
+        keys(name, "C-u")
         time.sleep(0.1)
     time.sleep(0.2)
 
 
 def send_text(name, text):
+    """Raises OSError at the first step tmux refuses: no text after a failed clear, no Enter after
+    failed text."""
     clear_input(name)
-    tmux("send-keys", "-t", pane(name), "-l", "--", text)
+    keys(name, "-l", "--", text)
     time.sleep(0.4)
-    tmux("send-keys", "-t", pane(name), "Enter")
+    keys(name, "Enter")
 
 
 def escape(name):
@@ -317,7 +360,7 @@ def switch(range_name, label, style):
 
 
 def style_session(name, bridge_on, click_command=None):
-    """Bar:  [folder] agent ...... ▸ name ...... [ON][OFF][public|private]
+    """Bar:  [folder] agent ...... ▸ name ...... [↑ update X][ON][OFF][public|private]
     The left shows the folder the session runs in, as it is on disk (two sessions in one folder
     show the same); the middle tells them apart with the name the phone uses.
     The lit one of ON (green) / OFF (red) is the bridge state; the other is dim.
@@ -332,13 +375,14 @@ def style_session(name, bridge_on, click_command=None):
     left = (f"#[{NAME}] {where.replace('#', '##')} "
             + switch("limit", agent(name), BAR)
             + "#{?@ab_show_limit,#{?@ab_limit,#{@ab_limit},Weekly usage unavailable },}")
-    right = (switch("on", "ON", GREEN if bridge_on else DIM)
+    right = ("#{?@ab_update,#{@ab_update},}"  # set_update
+             + switch("on", "ON", GREEN if bridge_on else DIM)
              + switch("off", "OFF", DIM if bridge_on else RED)
              + switch("private", PRIVACY_LABEL[private], RED if private else GREEN))
     # the conversation's name (Claude's session name) once it has one; until then the session's
     middle = f"#[{NAME}] ▸ #{{?@ab_conv,#{{@ab_conv}},{name}}} #[{BAR}]"
     for option, value in (("status-style", BAR), ("status-left-length", "80"),
-                          ("status-left", left), ("status-right-length", "40"), ("status-right", right),
+                          ("status-left", left), ("status-right-length", "64"), ("status-right", right),
                           ("status-justify", "centre"),
                           ("window-status-format", ""), ("window-status-current-format", middle)):
         tmux("set-option", "-t", pane(name), option, value)

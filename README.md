@@ -135,7 +135,6 @@ Send these in the paired Telegram chat (also shown by `/help`):
 | `/watch <name>\|all` / `/unwatch <name>\|all` | Forward replies from Mac-started turns for a session (or all); `/watching` shows the list. |
 | `/unlock <name> [min]` / `/lock <name>\|all` | Temporarily relax the block list for a session with your PIN (default 15 min, max 60 min). |
 | `/board` | Refresh and re-pin the live sessions board. |
-| `/topics` | Every session has its own thread in the chat (on by default): open one and type, or tap New Chat to start a session from a message. `/topics` turns this off or on. |
 | `/status` | Show the active session's state, mode, and last hook event. |
 | `/log [n]` | Show the last `n` terminal lines (default 30, max 200; capped at 3,000 characters; border-only lines are left out). |
 | `/stop` | Send `Esc` to the active session. |

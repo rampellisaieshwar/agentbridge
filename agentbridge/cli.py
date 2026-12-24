@@ -817,6 +817,12 @@ def cmd_click(a):
     if a.range == "limit" and sys.platform != "win32":
         tmuxctl.toggle_limit(name)
         return
+    if a.range == "update":
+        newer = known_update()
+        if newer and sys.platform != "win32":
+            tmuxctl.tmux("display-message", "-t", tmuxctl.pane(name), "-d", "6000",
+                         f"AgentBridge {newer} is available. To update, run: agb update")
+        return
     if a.range == "private":
         if tmuxctl.alive(name):
             set_privacy(name, not tmuxctl.is_private(name))

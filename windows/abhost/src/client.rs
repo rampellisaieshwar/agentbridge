@@ -337,6 +337,7 @@ fn status(name: &str) -> Result<Status> {
         title: value["title"].as_str().unwrap_or("").to_owned(),
         limit: value["limit"].as_str().unwrap_or("").to_owned(),
         limit_level: value["limit_level"].as_str().unwrap_or("").to_owned(),
+        update: value["update"].as_str().unwrap_or("").to_owned(),
         on: value["on"] == "1",
         private: value["private"] == "1",
     })

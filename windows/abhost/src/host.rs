@@ -87,7 +87,7 @@ fn reply(state: &mut State, req: Value, alive: &AtomicBool) -> Result<Value> {
         }
         // what the bottom bar of `attach` shows
         "status" => {
-            json!({"agent":state.options.get("@ab_agent"),"folder":state.options.get("@ab_folder"),"title":state.options.get("@ab_conv"),"limit":state.options.get("@ab_limit"),"limit_level":state.options.get("@ab_limit_level"),"on":state.options.get("@ab_on"),"private":state.options.get("@ab_private")})
+            json!({"agent":state.options.get("@ab_agent"),"folder":state.options.get("@ab_folder"),"title":state.options.get("@ab_conv"),"limit":state.options.get("@ab_limit"),"limit_level":state.options.get("@ab_limit_level"),"update":state.options.get("@ab_update"),"on":state.options.get("@ab_on"),"private":state.options.get("@ab_private")})
         }
         "get_option" => json!({"value":state.options.get(string("key")?)}),
         "resize" => {

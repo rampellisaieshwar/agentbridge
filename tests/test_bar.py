@@ -74,6 +74,20 @@ try:
     t.toggle_limit("winit")
     collapsed, _ = bar(80)
     check("click again hides usage and keeps the title", "week" not in collapsed and "▸ hi" in collapsed)
+    t.set_update("winit", "0.4.11")
+    wide, coloured = bar(100)
+    check("a newer version is shown left of ON, in amber", re.search(r"↑ update 0\.4\.11\s+ON\s+OFF\s+public", wide)
+          and "240;180;41" in coloured[:coloured.rfind("ON")] and wide.rstrip().endswith("public"), wide)
+    check("... it is its own click range", "range=user|update" in
+          real("-L", INNER, "show-options", "-v", "-t", "=ab-winit:", "@ab_update").stdout)
+    narrow, _ = bar(80)
+    check("at 80 columns the switches are still all there with it", "update 0.4.11" in narrow
+          and narrow.rstrip().endswith("public") and " ON " in narrow and " OFF " in narrow, narrow)
+    t.set_update("winit", "")
+    print("BAR 100:", wide); print("BAR  80:", narrow)
+    gone, _ = bar(100)
+    check("once updated the bar stops saying it and the switches are where they were",
+          "update" not in gone and gone.rstrip().rfind("public") == plain.rstrip().rfind("public"), gone)
     switch_at = plain.rstrip().rfind("public")
     t.set_private("winit", True); t.style_session("winit", True)
     plain, coloured = bar(100)
