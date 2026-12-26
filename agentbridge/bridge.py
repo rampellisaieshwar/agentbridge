@@ -28,6 +28,7 @@ from .httpserver import App, HTTPException, JSONResponse, PlainTextResponse, Req
 
 from . import __version__, config, live, outfiles, policy, tgui, update
 from .drivers import terminal as tmuxctl
+from .drivers.screen import trust_step
 
 MACHINE = config.MACHINE  # what phone messages call this computer
 log = logging.getLogger("agentbridge")
@@ -420,6 +421,9 @@ async def send_telegram(client, row):
 HEADER = re.compile(r"^\[([a-z0-9][a-z0-9_-]{0,30})\] ?")
 
 
+FILE_NAME = re.compile(r"(?<![\w./&-])([\w+-][\w.+-]*\.[A-Za-z]\w{0,9})\b")
+
+
 def render(text, fmt, meta=None):
     """Internal text says "[name] ..."; Telegram shows a bold "▸ name" header (or, for a status
     note, one italic line; for a finished reply, meta's header). Returns (session, html, plain
@@ -430,7 +434,10 @@ def render(text, fmt, meta=None):
     esc = lambda t: html.escape(t, quote=False)
     if fmt == "note":
         who = f"▸ {session} · " if session else ""
-        return session, f"<i>{esc(who + rest)}</i>", who + rest
+        shown = esc(who + rest)
+        if rest.startswith("📎"):  # hello.py is not a web address
+            shown = FILE_NAME.sub(r"</i><code>\1</code><i>", shown)
+        return session, f"<i>{shown}</i>", who + rest
     if fmt == "done":
         header = (meta or {}).get("header", "")
         plain = html.unescape(re.sub(r"<[^>]+>", "", header))
@@ -1492,12 +1499,17 @@ CLOSED_TTL = 24 * 3600
 
 
 async def terminal_closed(session, payload, conversation):
-    """A terminal showing `session` was closed. When that ended the session (no other terminal
-    showed it), say so with ↩ Resume, so a session never just vanishes from the phone."""
+    """A terminal showing `session` was closed. The session keeps running: when no terminal shows it
+    any more, say so once, with a button to end it. If it ended all the same (the agent quit with its
+    terminal, or an `agb` from before 0.4.12 still showed it), say that, with ↩ Resume."""
     deadline = time.time() + CLOSE_WAIT
     while session in await asyncio.to_thread(tmuxctl.names):
         if time.time() > deadline:
-            return  # still running: another terminal shows it
+            attached = getattr(tmuxctl, "attached", None)
+            if attached and await asyncio.to_thread(attached, session):
+                return  # another terminal shows it, or it was opened again
+            return say(f"[{session}] Its terminal at the {MACHINE} was closed. The session keeps running.",
+                       fmt="note", buttons=[[{"text": "⏹ End it", "callback_data": f"l:end:{session}"}]])
         await asyncio.sleep(0.25)
     finish_working(session)
     agent, folder = payload.get("agent") or "", payload.get("folder") or ""
@@ -1920,6 +1932,7 @@ async def start_session(agent, folder, resume=False, stop_first=False):
 
 async def wait_ready(name, resume=False):
     """Tell the phone when the new session can take a message, or show what it is asking."""
+    unclear = 0
     for _ in range(40):
         await asyncio.sleep(0.5)
         state = tmuxctl.state(name)
@@ -1943,8 +1956,14 @@ async def wait_ready(name, resume=False):
                        + "\n".join(lines))
         if "trust" in screen.lower():
             lines = [l for l in screen.strip().splitlines() if l.strip()][-14:]
+            if trust_step([l.strip() for l in lines]) is None:  # half drawn, or Codex's review of its hooks
+                unclear += 1
+                if unclear < 4:
+                    continue
+                return say(f"[{name}] It asks something that is answered at the {MACHINE}:\n" + "\n".join(lines),
+                           buttons=[[{"text": "✖ Cancel", "callback_data": f"k:{name}"}]])
             return say(f"[{name}] It asks whether to trust this folder:\n" + "\n".join(lines),
-                       buttons=[[{"text": "✅ Trust (Enter)", "callback_data": f"e:{name}"},
+                       buttons=[[{"text": "✅ Trust", "callback_data": f"e:{name}"},
                                  {"text": "✖ Cancel", "callback_data": f"k:{name}"}]])
     return say(f"[{name}] Started, now {tmuxctl.state(name)}. /log shows its screen.")
 
@@ -1955,16 +1974,20 @@ def cli_hold_mark():
 
 
 async def starting_tap(action, name):
-    """Enter or Cancel on a session the phone just started (the trust question)."""
+    """Trust or Cancel on a session the phone just started (the trust question)."""
     if STARTING.get(name, 0) < time.time() or name not in tmuxctl.names():
         return "Only for a session that is still starting."
     if action == "k":
         STARTING.pop(name, None)
         await asyncio.to_thread(tmuxctl.kill, name)
         return f"{name} closed."
-    await asyncio.to_thread(tmuxctl.press_enter, name)
-    asyncio.create_task(wait_ready(name))
-    return "Enter sent."
+    try:
+        trusted = await asyncio.to_thread(tmuxctl.trust_folder, name)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("answering the trust question of %s failed: %s", name, exc)
+        trusted = False
+    asyncio.create_task(wait_ready(name))  # not answered: shows the question again
+    return "Trusted." if trusted else f"Could not find its Yes option, so it was not answered. Answer it at the {MACHINE}."
 
 
 # ---- WhatsApp commands ------------------------------------------------------
@@ -2096,6 +2119,29 @@ def start_working(session):
     WORK_WAKE.set()
 
 
+INTERRUPTED = {}  # session -> when the phone last pressed Esc in it
+NO_REPLY_WAIT = float(os.environ.get("AB_NO_REPLY_WAIT", "4"))
+
+
+def interrupt(session):
+    INTERRUPTED[session] = time.time()
+    tmuxctl.escape(session)
+
+
+async def tell_no_reply(session, entry):
+    """A phone turn went quiet and no reply came (the agent showed an error and stopped: a model
+    the account cannot use, a limit, no network): send what its screen says instead of nothing."""
+    for _ in range(2):  # twice idle: a screen caught between two steps is not the end
+        await asyncio.sleep(NO_REPLY_WAIT)
+        if (session in WORKING or entry["done"] or session not in tmuxctl.shared_names()
+                or max(LAST_STOP.get(session, 0), INTERRUPTED.get(session, 0)) >= entry["t"] - 1
+                or last_hook_time(session) < entry["t"] - 1  # its hooks are silent: check_hooks_heard says so
+                or await asyncio.to_thread(tmuxctl.state, session) != "idle"):
+            return
+    screen = tail(screen_for_phone(await asyncio.to_thread(tmuxctl.capture, session, 0)), 1500)
+    say(f"[{session}] ⚠ It stopped without a reply. Its screen:{tgui.MONO}{screen}", fmt="mono")
+
+
 def finish_working(session):
     entry = WORKING.get(session)
     if entry:
@@ -2150,7 +2196,7 @@ def stop_tap(session):
     state = tmuxctl.state(session)
     if state != "busy":  # Esc on a permission prompt would answer it; on an idle agent it does nothing
         return "It is waiting for your answer." if state == "prompt" else "It is not working right now."
-    tmuxctl.escape(session)
+    interrupt(session)
     asyncio.create_task(deliver_when_idle(session))  # an interrupted turn sends no Stop hook
     return "Stopped."
 
@@ -2212,6 +2258,8 @@ async def working_loop():
                         await tg_call(client, "deleteMessage", chat_id=tg_chat(), message_id=entry["id"])
                     if WORKING.get(session) is entry:
                         del WORKING[session]
+                        if not entry["done"]:
+                            asyncio.create_task(tell_no_reply(session, entry))
             WORK_WAKE.clear()
             try:
                 await asyncio.wait_for(WORK_WAKE.wait(), WORK_TICK if WORKING else 60)
@@ -2286,7 +2334,7 @@ async def busy_tap(hold_id, choice):
         if state != "busy":
             return f"{session}: {REFUSE[state]}", None
         HELD.pop(hold_id, None)
-        tmuxctl.escape(session)
+        interrupt(session)
         return "Stopped.", "stopped: Claude takes your message now"
     if state == "idle":  # it finished meanwhile: every choice simply sends
         HELD.pop(hold_id, None)
@@ -2305,7 +2353,7 @@ async def busy_tap(hold_id, choice):
 
 async def stop_and_send(session, text):
     """Esc, then send once the input box is back. -> the line for the phone."""
-    tmuxctl.escape(session)
+    interrupt(session)
     waited = 0.0
     while waited < STOP_WAIT:
         await asyncio.sleep(0.5)
@@ -2458,7 +2506,7 @@ async def handle_text(text, target=None):
             return say(f"[{session}] last {lines} lines{tgui.MONO}{screen}", fmt="mono")
         return say(f"[{session}]\n{screen}")
     if command == "/stop":
-        tmuxctl.escape(session)
+        interrupt(session)
         await asyncio.sleep(1.5)
         asyncio.create_task(deliver_queued(session))
         return say(f"[{session}] Esc sent. Now {tmuxctl.state(session)}.")
@@ -3421,6 +3469,7 @@ def purge_history():
     old = "select id from approvals where status != 'pending' and coalesce(created, 0) < ?"
     DB.execute(f"delete from cards where approval in ({old})", (cutoff,))
     DB.execute(f"delete from approvals where id in ({old})", (cutoff,))
+    DB.execute("pragma wal_checkpoint(truncate)")  # the deleted text is also in agentbridge.db-wal
 
 
 def setup():

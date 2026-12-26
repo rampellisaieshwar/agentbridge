@@ -166,14 +166,22 @@ fn control_session() {
         matches!(child.0.try_wait(), Ok(None)),
         "closing one of two terminals ended the session"
     );
-    // The last terminal closes: the session ends with it, like a plain agent.
+    // The last terminal closes: the session keeps running, and can be shown again.
     drop(second);
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        matches!(child.0.try_wait(), Ok(None)),
+        "closing the last terminal ended the session"
+    );
+    assert_eq!(terminals(), json!(0), "the closed terminal is gone");
+    let again = attach();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(terminals(), json!(1), "it can be shown again");
+    drop(again);
+    assert!(run(&["kill", "--name", "test"]).status.success());
     let deadline = Instant::now() + Duration::from_secs(15);
     while matches!(child.0.try_wait(), Ok(None)) {
-        assert!(
-            Instant::now() < deadline,
-            "closing the last terminal left the session running"
-        );
+        assert!(Instant::now() < deadline, "kill left the session running");
         thread::sleep(Duration::from_millis(50));
     }
     let deadline = Instant::now() + Duration::from_secs(5);

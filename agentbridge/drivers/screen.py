@@ -1,5 +1,6 @@
 """Shared terminal screen heuristics."""
 import re
+import time
 
 RULE = re.compile(r"^[─━╌]{10,}")
 
@@ -65,3 +66,42 @@ def screen_state(lines, spec_name, *, recognize_welcome=False, busy_rows=None):
             r"Welcome to Claude Code v\d+(?:\.\d+)+", lines[0]):
         return "prompt"
     return "unknown"
+
+
+# ---- "Do you trust this folder?" -------------------------------------------------------------
+# Which answer the cursor starts on differs per agent and version (Claude: "No, exit" since
+# December 2026), so a bare Enter may close the session.
+YES = re.compile(r"(?:[❯›>]\s*)?(?:\d+\.\s*)?yes\b", re.I)
+
+
+def trust_step(lines):
+    """The next key towards "Yes": "down", "up", "enter" (the cursor is on it), or None: this is
+    not a trust question with a cursor and a Yes near each other."""
+    cursor = next((i for i in reversed(range(len(lines))) if re.match(r"[❯›>]\s*\S", lines[i])), None)
+    if cursor is None or not any("trust" in l.lower() for l in lines[max(0, cursor - 12):cursor + 1]):
+        return None
+    near = [i for i in range(max(0, cursor - 3), min(len(lines), cursor + 4)) if YES.match(lines[i])]
+    if not near:
+        return None
+    yes = min(near, key=lambda i: abs(i - cursor))
+    return "enter" if yes == cursor else "down" if yes > cursor else "up"
+
+
+def answer_trust(read, press):
+    """Move to "Yes" and press Enter, only once the screen shows the cursor there. read() -> the
+    screen's lines; press("down" | "up" | "enter"). False: Enter was not pressed."""
+    for _ in range(4):
+        before = read()
+        step = trust_step(before)
+        if step is None:
+            return False
+        press(step)
+        if step == "enter":
+            return True
+        for _ in range(20):  # wait for the move to show: a second key too soon could go past it
+            time.sleep(0.1)
+            if read() != before:
+                break
+        else:
+            return False
+    return False

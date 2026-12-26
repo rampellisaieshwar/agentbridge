@@ -3,12 +3,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 
 PREFIX = "ab-"
 MODE_TEXT = {"auto": "auto mode on", "manual": "manual mode on",
              "acceptEdits": "accept edits on", "plan": "plan mode on"}
-from .screen import AGENTS, _lines, _input_box, _codex_input, screen_state
+from .screen import AGENTS, _lines, _input_box, _codex_input, answer_trust, screen_state
 
 
 # Full path: a bar click runs ab with tmux's own environment, whose PATH may lack Homebrew.
@@ -227,6 +228,12 @@ def press_enter(name):
     tmux("send-keys", "-t", pane(name), "Enter")
 
 
+def trust_folder(name):
+    """Answer "Yes" to the agent's trust question. False: no such question, Enter not pressed."""
+    keys_of = {"down": "Down", "up": "Up", "enter": "Enter"}
+    return answer_trust(lambda: _lines(capture(name)), lambda key: keys(name, keys_of[key]))
+
+
 def set_mode(name, target):
     for _ in range(7):
         if mode(name) == target:
@@ -400,15 +407,67 @@ def style_all(bridge_on, click_command=None):
 
 # ---- session lifecycle (used by the CLI) ------------------------------------------------
 
+APART_LABEL = "com.agentbridge.sessions"
+
+
+def _start_apart(args, name):
+    """macOS: when this session starts the tmux server, have launchd start it. True if it did.
+
+    A server started from an editor's terminal belongs to that app (its "coalition") even as a
+    daemon. After Cmd+Q macOS keeps the app in the Dock while anything of it still runs, and
+    quitting it there kills all of that: the server, and with it every session, also those of other
+    terminals. A server launchd starts belongs to no app. It gets this process's environment and
+    limits, as if started here. Any failure (no GUI login, say over ssh): the caller starts it itself.
+    The cost: the editor's folder permissions no longer count, so macOS asks once whether tmux may
+    open Desktop, Documents or Downloads. AB_SERVER_APART=0 starts the server the old way."""
+    if sys.platform != "darwin" or os.environ.get("AB_SERVER_APART") == "0" or tmux("list-sessions").returncode == 0:
+        return False
+    import plistlib
+    import resource
+    import tempfile
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("TMUX", "TMUX_PANE") and not re.search(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]", k + v)}
+    job = {"Label": f"{APART_LABEL}.{os.getpid()}", "ProgramArguments": [TMUX_BIN, *args],
+           "RunAtLoad": True, "AbandonProcessGroup": True, "ProcessType": "Interactive",
+           "EnvironmentVariables": env}
+    if soft != resource.RLIM_INFINITY:
+        job["SoftResourceLimits"] = {"NumberOfFiles": soft}
+    if hard != resource.RLIM_INFINITY:
+        job["HardResourceLimits"] = {"NumberOfFiles": hard}
+    domain = f"gui/{os.getuid()}"
+    folder = tempfile.mkdtemp(prefix="agentbridge-")  # 0700: the environment may hold keys
+    try:
+        path = os.path.join(folder, "sessions.plist")
+        with open(path, "wb") as f:
+            plistlib.dump(job, f)
+        if subprocess.run(["/bin/launchctl", "bootstrap", domain, path], capture_output=True, timeout=10).returncode:
+            return False
+        for _ in range(100):
+            if alive(name):
+                return True
+            time.sleep(0.05)
+        return False
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return alive(name)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        try:  # the job is done; the server it started is a daemon of its own and stays
+            subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{job['Label']}"], capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def new_session(name, directory, env, command, columns=120, lines=40):
     """Start `command` (a list) detached in a new bridged session. Returns an error text or None."""
     args = ["new-session", "-d", "-s", PREFIX + name, "-x", str(columns), "-y", str(lines), "-c", directory]
     # `env K=V cmd` rather than tmux's -e, which tmux 3.0 (Ubuntu 20.04) does not have.
     if env:
         command = ["env", *(f"{key}={value}" for key, value in env.items()), *command]
-    result = tmux(*args, *command)
-    if result.returncode:
-        return result.stderr.strip() or "tmux failed"
+    if not _start_apart([*args, *command], name):
+        result = tmux(*args, *command)
+        if result.returncode:
+            return result.stderr.strip() or "tmux failed"
     tmux("set-option", "-t", pane(name), "mouse", "on")
     return None
 
@@ -416,10 +475,9 @@ def new_session(name, directory, env, command, columns=120, lines=40):
 def attach(name):
     """Show the session in this terminal, until it ends or the terminal leaves it (never returns).
 
-    Ctrl+B then D (tmux's detach) leaves the session running, for the phone. Closing the terminal
-    (the window or tab, quitting VS Code, a dropped ssh) ends the session, as it would end a plain
-    agent, unless another terminal still shows it. A session no terminal shows (started from the
-    phone) keeps running; once a terminal shows it, closing that terminal ends it."""
+    The session outlives the terminal: Ctrl+B then D (tmux's detach), closing the window or tab,
+    quitting the editor or a dropped ssh all leave it running. It ends when the agent is quit, with
+    `agb kill` or from the phone. A terminal that was closed (not detached) is reported to the bridge."""
     import signal
     if os.environ.get("TMUX"):  # already inside tmux: hand over to tmux as before
         os.execvp(TMUX_BIN, [TMUX_BIN, "attach-session", "-t", session(name)])
@@ -439,16 +497,8 @@ def attach(name):
         time.sleep(0.3)  # tmux saw the hangup first: ours is on its way
     if hung:
         from .. import hook
-        hook.terminal_closed(name, *what)  # first: the bridge notes the conversation to resume
-        end_if_unseen(name)
+        hook.terminal_closed(name, *what)
     os._exit(code if code >= 0 else 1)  # the terminal may be gone: nothing to flush to
-
-
-def end_if_unseen(name):
-    """End the session when no terminal shows it any more (its last terminal was closed)."""
-    clients = tmux("list-clients", "-t", session(name), "-F", "#{client_pid}")
-    if clients.returncode == 0 and not clients.stdout.strip():
-        kill(name)
 
 
 def kill(name):

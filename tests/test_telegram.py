@@ -538,7 +538,7 @@ say_and_expect("/unwatch wm", "Stopped watching wm")
 n, ph, dc = len(sent()), len(sent("sendPhoto")), len(sent("sendDocument"))
 wm_turn("", [("Write", {"file_path": "gone.md", "content": "x"})]); gone = made("gone.md", b"# soon gone\n")
 wm_stop("GONE-REPLY wrote gone.md")
-offer = expect(r"Files changed: gone\.md", start=n)
+offer = expect(r"Files changed: .*gone\.md", start=n)
 check("only code changed: one quiet line with a button, nothing sent", offer and "Send it" in json.dumps(offer, ensure_ascii=False)
       and offer.get("disable_notification") and not uploads(ph, dc), offer)
 os.remove(gone); fl = re.search(r"fl:[0-9a-f]{8}", json.dumps(offer or {}))
@@ -1310,7 +1310,7 @@ check("/end of a missing session", say_and_expect("/end nosuch", "No session nos
 subprocess.run(["tmux", "kill-session", "-t", "=ab-proj-one"], capture_output=True, env=ENV)
 shutil.rmtree(OUT, ignore_errors=True)
 
-print("--- a closed terminal ends a session: the phone is told, with Resume")
+print("--- a closed terminal: the phone hears that the session runs on, or that it ended")
 CLOSED_CONV = "7d1c2a3b-0000-4000-8000-00000000c105"
 SHUT_DIR = __import__("tempfile").mkdtemp(prefix="ab-shut-") + "/shut proj"; os.makedirs(SHUT_DIR)
 subprocess.run(["tmux", "new-session", "-d", "-s", "ab-shut", "sleep 300"], env=ENV)
@@ -1331,8 +1331,11 @@ k = len(sent("answerCallbackQuery")); tap(f"rs:{token[1] if token else '0000'}")
 check("the button works once", expect("expired", "answerCallbackQuery", k))
 subprocess.run(["tmux", "new-session", "-d", "-s", "ab-still", "sleep 300"], env=ENV)
 n = len(sent()); hook_as("still", "TerminalClosed", {"agent": "claude", "folder": SHUT_DIR})
-time.sleep(4.5)
-check("another terminal still shows it (session runs on): nothing said", not expect("still.*Ended", start=n, secs=0.5))
+m = expect(r"still.*was closed\. The session keeps running", start=n, secs=10)
+check("no terminal shows it now: the phone hears it runs on, silently, with End",
+      m and m.get("disable_notification") and "l:end:still" in json.dumps(m.get("reply_markup")), m or sent()[n:])
+n = len(sent()); tap("l:end:still")
+check("... and that button asks before ending it", expect(r"still.{0,6}End this", start=n))
 subprocess.run(["tmux", "kill-session", "-t", "=ab-still"], env=ENV)
 subprocess.run(["tmux", "new-session", "-d", "-s", "ab-hide", "sleep 300"], env=ENV)
 subprocess.run([ROOT + "/.venv/bin/python", "-c", "from agentbridge.drivers import tmux; tmux.set_private('hide', True)"], env=ENV)
@@ -1382,6 +1385,9 @@ r = hook_event("desk", "PermissionRequest", {"tool_name": "Bash", "tool_input": 
 check("typed at the terminal, terminal open: no decision from the bridge (the agent asks there)",
       r.json() == {}, r.text)
 check("... and nothing on the phone", not expect("desk-local", start=n, secs=2))
+n = len(sent()); hook_as("desk", "TerminalClosed", {"agent": "claude", "folder": SHUT_DIR})
+time.sleep(3.5)
+check("one terminal closed, another still shows it: nothing said", not expect("desk.*was closed", start=n, secs=1))
 POL.mark_remote(RUN, "desk", "do it"); POL.note_prompt(RUN, "desk")  # this turn came from the phone
 n = len(sent()); res = []
 th = threading.Thread(target=lambda: res.append(hook_event("desk", "PermissionRequest",

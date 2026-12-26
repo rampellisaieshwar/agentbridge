@@ -80,6 +80,8 @@ jobs:
           python -m unittest discover -v -s tests -p 'test_win*.py'
           python tests/test_outfiles.py  # which of an agent's files go to the phone: paths differ on Windows
           python tests/test_delivery.py  # a failed send is not reported as sent; a queued message is kept
+          python tests/test_trust.py  # the Trust button picks Yes, wherever the cursor starts
+          python tests/test_noreply.py  # an agent that stops on an error is not silence
           if [ "$RUNNER_OS" = Windows ]; then
             python tests/test_policy.py WindowsPolicyTests
           else

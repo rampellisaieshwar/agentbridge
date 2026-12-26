@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closing the terminal ends the session; Ctrl+B then D leaves it running (Mac/Linux, tmux).
+"""Closing the terminal leaves the session running, as Ctrl+B then D does (Mac/Linux, tmux).
 Real terminals (ptys) attach through tmuxctl.attach on a private tmux server, never the user's.
 Run: .venv/bin/python tests/test_closeterm.py"""
 import os, shutil, subprocess, sys, tempfile, time
@@ -8,8 +8,7 @@ if os.name != "posix" or not shutil.which("tmux"):
     print("SKIP: needs tmux on macOS/Linux"); sys.exit(0)
 os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="ab-close-")  # before anything runs tmux
 os.environ.pop("TMUX", None)
-# A stand-in bridge: what the terminal tells it when it closes, and whether the session was still
-# there at that moment (the bridge must note the conversation before the session ends).
+# A stand-in bridge: what the terminal tells it when it closes.
 import http.server, json, threading
 RUN = tempfile.mkdtemp(prefix="ab-close-run-")
 open(os.path.join(RUN, "hook_token"), "w").write("tok")
@@ -81,26 +80,28 @@ def wait_gone(pid, secs=10):
     return False
 
 
-def gone_within(name, secs=5):
-    end = time.time() + secs
-    while time.time() < end and alive(name):
-        time.sleep(0.1)
-    return not alive(name)
+def stays(name, secs=1.5):
+    """Still running a while after its terminal went, with no terminal showing it."""
+    time.sleep(secs)
+    return alive(name) and clients(name) == 0
 
 
 try:
     t.tmux("new-session", "-d", "-s", "keeper", "sleep 300")  # keeps the server up between cases
 
-    print("--- closing the terminal ends the session")
+    print("--- closing the terminal leaves the session running")
     start("close")
     pid, fd = terminal("close")
     check("the terminal shows the session", clients("close") == 1, clients("close"))
     os.close(fd)  # the window closes: the terminal hangs up
     check("the terminal's process ends", wait_gone(pid), pid)
-    check("closing the terminal ended the session", gone_within("close"))
+    check("closing the terminal left the session running", stays("close"))
+    pid, fd = terminal("close")
+    check("it can be shown again", clients("close") == 1, clients("close"))
+    os.close(fd); wait_gone(pid)
 
     told = [x for x in TOLD if x["session"] == "close"]
-    check("the bridge is told (with the agent and folder), while the session is still there",
+    check("the bridge is told, with the agent and folder",
           told and told[0]["event"] == "TerminalClosed" and told[0]["token"] == "tok"
           and told[0]["payload"] == {"agent": "claude", "folder": "/work/My Proj"} and told[0]["alive_then"], TOLD)
 
@@ -133,7 +134,7 @@ try:
     check("closing one terminal keeps it (the other still shows it)", alive("two"))
     os.close(b_fd)
     wait_gone(b_pid)
-    check("closing the last terminal ends it", gone_within("two"))
+    check("closing the last terminal keeps it too", stays("two"))
 
     print("--- a session no terminal shows (started from the phone)")
     start("phone")
@@ -142,7 +143,7 @@ try:
     pid, fd = terminal("phone")
     os.close(fd)
     wait_gone(pid)
-    check("once opened in a terminal, closing that terminal ends it", gone_within("phone"))
+    check("opened in a terminal and closed again: still running", stays("phone"))
 
     print("--- the session ends by itself (/exit)")
     start("exits")

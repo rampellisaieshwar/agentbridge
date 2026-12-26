@@ -8,7 +8,7 @@ import time
 import threading
 
 from . import tmux as _screen_logic
-from .screen import AGENTS, _lines, _input_box, _codex_input, screen_state
+from .screen import AGENTS, _lines, _input_box, _codex_input, answer_trust, screen_state
 
 PREFIX = "ab-"
 _processes = {}
@@ -132,6 +132,11 @@ def press_enter(name):
     _send(name, "\r")
 
 
+def trust_folder(name):
+    keys_of = {"down": "\x1b[B", "up": "\x1b[A", "enter": "\r"}
+    return answer_trust(lambda: _lines(capture(name)), lambda key: _send(name, keys_of[key]))
+
+
 def set_mode(name, target):
     for _ in range(7):
         if mode(name) == target:
@@ -207,9 +212,9 @@ def new_session(name, directory, env, command, columns=120, lines=40):
 
 
 def attach(name):
-    """Show the session here. abhost ends it when this window closes and no other window shows it
-    (Ctrl+] detaches and leaves it running); the bridge is told, so the phone can offer ↩ Resume."""
-    what = (agent(name), folder(name))  # read now: once it has ended, nothing can say
+    """Show the session here. It keeps running when this window closes, as after Ctrl+] (detach);
+    the bridge is told of a closed window, so the phone can say the session is still there."""
+    what = (agent(name), folder(name))
     handler = _on_window_close(lambda: _tell_closed(name, *what))
     # the Python that a click on the bottom bar runs `agentbridge click` with
     subprocess.run([_binary(), "attach", "--name", PREFIX + name], check=False,

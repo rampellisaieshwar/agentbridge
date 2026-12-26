@@ -91,8 +91,8 @@ def post(body, timeout):
 
 
 def terminal_closed(name, agent, folder):
-    """Tell the bridge a terminal showing `name` was closed (it says so on the phone, with
-    ↩ Resume, if that ended the session). Best effort: the terminal is going away."""
+    """Tell the bridge a terminal showing `name` was closed (it says on the phone that the session
+    still runs). Best effort: the terminal is going away."""
     try:
         post({"session": name, "event": "TerminalClosed", "payload": {"agent": agent, "folder": folder}}, 2)
     except Exception:  # no bridge running, no token yet: nothing to tell

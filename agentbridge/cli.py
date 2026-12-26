@@ -319,7 +319,7 @@ def open_elsewhere(agent_name, directory, args):
     name = open_here[0]
     try:
         answer = input(f"agentbridge: {agent_name} is already open in this folder as '{name}', with no "
-                       f"terminal showing it (maybe started from the phone).\n"
+                       f"terminal showing it (its terminal was closed, or the phone started it).\n"
                        f"Show it here instead of starting another copy? [Y/n] ")
     except (EOFError, KeyboardInterrupt):
         print()

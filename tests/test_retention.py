@@ -50,11 +50,11 @@ check("running it again changes nothing", count("outbox") == 2 and count("events
 
 DB.execute("pragma wal_checkpoint(truncate)")
 DB.execute("insert into outbox(body, status, created) values(?,?,?)", ("GONE-" + SECRET, "sent", old))
-DB.execute("pragma wal_checkpoint(truncate)")
+DB.execute("insert into outbox(body, status, created) values(?,?,?)", ("GONE-" + SECRET, "sent", old))  # still in the -wal
 bridge.purge_history()
-DB.execute("pragma wal_checkpoint(truncate)")
-with open(bridge.DB_PATH, "rb") as f:
-    check("the deleted text is no longer in the database file", b"GONE-" not in f.read())
+for path in (bridge.DB_PATH, bridge.DB_PATH + "-wal"):
+    with open(path, "rb") as f:
+        check(f"the deleted text is no longer in {os.path.basename(path)}", b"GONE-" not in f.read())
 
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed"); print("failed:", bad)
