@@ -521,33 +521,87 @@ def new_session(name, directory, env, command, columns=120, lines=40):
     return None
 
 
+def _named(agent_name):
+    """The tmux program under the agent's name, for the terminal's title: VS Code (and others) call a
+    terminal after the program in front, and macOS takes that name from the file itself, so a link is
+    not enough there. A copy in the data folder, renewed when tmux changes; TMUX_BIN if that fails."""
+    import filecmp
+    from .. import config
+    try:
+        source = os.path.realpath(TMUX_BIN)
+        path = os.path.join(config.HOME, "names", agent_name)  # never on the PATH: it is not the agent
+        if not (os.path.exists(path) and filecmp.cmp(source, path)):  # same size and time
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            new = f"{path}.{os.getpid()}"
+            try:
+                shutil.copy2(source, new)
+                if subprocess.run([new, "-V"], capture_output=True, timeout=5).returncode:
+                    return TMUX_BIN
+                os.replace(new, path)
+            finally:
+                if os.path.exists(new):
+                    os.unlink(new)
+        return path
+    except (OSError, subprocess.SubprocessError):
+        return TMUX_BIN
+
+
 def attach(name):
     """Show the session in this terminal, until it ends or the terminal leaves it (never returns).
 
     The session outlives the terminal: Ctrl+B then D (tmux's detach), closing the window or tab,
     quitting the editor or a dropped ssh all leave it running. It ends when the agent is quit, with
-    `agb kill` or from the phone. A terminal that was closed (not detached) is reported to the bridge."""
+    `agb kill` or from the phone. A terminal that was closed (not detached) is reported to the bridge.
+
+    This process becomes the tmux client, named after the agent, so the terminal's title says
+    "claude" and not "Python"; a child of it waits to report the closed terminal."""
     import signal
     if os.environ.get("TMUX"):  # already inside tmux: hand over to tmux as before
         os.execvp(TMUX_BIN, [TMUX_BIN, "attach-session", "-t", session(name)])
-    hung = []
     what = (agent(name), folder(name))  # read now: once it has ended, nothing can say
-    client = subprocess.Popen([TMUX_BIN, "attach-session", "-t", session(name)])
-
-    def hangup(signum, _frame):  # the terminal went away
-        hung.append(signum)
-        if client.poll() is None:
-            client.send_signal(signal.SIGHUP)
-
-    signal.signal(signal.SIGHUP, hangup)
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is the agent's (tmux sends it on)
-    code = client.wait()
-    if code and not hung:
-        time.sleep(0.3)  # tmux saw the hangup first: ours is on its way
-    if hung:
-        from .. import hook
-        hook.terminal_closed(name, *what)
-    os._exit(code if code >= 0 else 1)  # the terminal may be gone: nothing to flush to
+    program = _named(what[0])
+    command = [what[0], "attach-session", "-t", session(name)]
+    hung = []
+    signal.signal(signal.SIGHUP, lambda signum, _frame: hung.append(signum))  # before the fork: none is missed
+    me = os.getpid()
+    alone = os.getsid(0) == me  # the terminal runs agb itself, no shell: when this ends, so does the terminal
+    sys.stdout.flush()
+    sys.stderr.flush()
+    child = os.fork()
+    if bool(child) != alone:  # the tmux client: this process, or alone, a child put in front
+        try:
+            if alone:
+                signal.signal(signal.SIGTTOU, signal.SIG_IGN)  # or taking the terminal would stop it
+                os.setpgid(0, 0)
+                os.tcsetpgrp(0, os.getpid())
+                signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+            for number in (signal.SIGPIPE, signal.SIGXFSZ):  # Python ignores these; tmux should not
+                signal.signal(number, signal.SIG_DFL)
+            if not hung:  # closed already: exec would forget it
+                os.execv(program, command)
+        finally:
+            os._exit(1)
+    code = 0
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is the agent's (tmux sends it on)
+        if alone:
+            code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+            if code and not hung:
+                time.sleep(0.3)  # tmux saw the hangup first: ours is on its way
+        else:
+            while not hung and os.getppid() == me:
+                time.sleep(0.5)  # a signal ends it at once
+            if not hung:
+                time.sleep(0.3)
+        if hung:
+            # a new program: macOS's network code may crash in a forked copy of a process that used it
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            subprocess.Popen([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                              "from agentbridge import hook; hook.terminal_closed(*sys.argv[2:])", root, name, *what],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    finally:
+        os._exit(code if code >= 0 else 1)  # the terminal may be gone: nothing to flush to
 
 
 def kill(name):

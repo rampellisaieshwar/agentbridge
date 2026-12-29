@@ -2,7 +2,7 @@
 """Closing the terminal leaves the session running, as Ctrl+B then D does (Mac/Linux, tmux).
 Real terminals (ptys) attach through tmuxctl.attach on a private tmux server, never the user's.
 Run: .venv/bin/python tests/test_closeterm.py"""
-import os, shutil, subprocess, sys, tempfile, time
+import os, shlex, shutil, subprocess, sys, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.name != "posix" or not shutil.which("tmux"):
     print("SKIP: needs tmux on macOS/Linux"); sys.exit(0)
@@ -13,6 +13,7 @@ import http.server, json, threading
 RUN = tempfile.mkdtemp(prefix="ab-close-run-")
 open(os.path.join(RUN, "hook_token"), "w").write("tok")
 os.environ["AB_RUN_DIR"] = RUN
+os.environ["AGENTBRIDGE_HOME"] = tempfile.mkdtemp(prefix="ab-close-home-")  # the named copies of tmux go here
 TOLD = []
 
 
@@ -55,14 +56,19 @@ def start(name):
     t.set_agent(name, "claude"); t.set_folder(name, "/work/My Proj")
 
 
+SHELL = True  # as people do: agb typed in a shell. False: the terminal runs agb itself.
+
+
 def terminal(name):
     """A terminal showing `name` through tmuxctl.attach. Returns (pid, pty fd)."""
+    command = [sys.executable, "-c", f"import sys; sys.path.insert(0, {ROOT!r}); "
+                                     f"from agentbridge.drivers import tmux; tmux.attach({name!r})"]
+    if SHELL:  # -i: every command a job of its own, in front while it runs
+        command = [shutil.which("bash"), "--norc", "--noprofile", "-i", "-c", shlex.join(command) + "; exit $?"]
     pid, fd = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
-        os.execv(sys.executable, [sys.executable, "-c",
-                                  f"import sys; sys.path.insert(0, {ROOT!r}); "
-                                  f"from agentbridge.drivers import tmux; tmux.attach({name!r})"])
+        os.execv(command[0], command)
     for _ in range(50):
         if clients(name) >= 1:
             break
@@ -70,9 +76,29 @@ def terminal(name):
     return pid, fd
 
 
-def wait_gone(pid, secs=10):
+def front(fd):
+    """What a terminal is called after: the name of the process in front (as VS Code reads it)."""
+    group = os.tcgetpgrp(fd)
+    return subprocess.run(["ps", "-o", "ucomm=", "-p", str(group)], capture_output=True, text=True).stdout.strip()
+
+
+def drain(fd):
+    """Read what the terminal shows, as a real one does (else a shell waits for it to be read)."""
+    import select
+    end = time.time() + 0.05
+    while time.time() < end and select.select([fd], [], [], 0)[0]:
+        try:
+            if not os.read(fd, 65536):
+                return
+        except OSError:
+            return
+
+
+def wait_gone(pid, secs=10, fd=None):
     end = time.time() + secs
     while time.time() < end:
+        if fd is not None:
+            drain(fd)
         done, _ = os.waitpid(pid, os.WNOHANG)
         if done:
             return True
@@ -86,8 +112,7 @@ def stays(name, secs=1.5):
     return alive(name) and clients(name) == 0
 
 
-try:
-    t.tmux("new-session", "-d", "-s", "keeper", "sleep 300")  # keeps the server up between cases
+def cases():
 
     print("--- closing the terminal leaves the session running")
     start("close")
@@ -100,19 +125,39 @@ try:
     check("it can be shown again", clients("close") == 1, clients("close"))
     os.close(fd); wait_gone(pid)
 
+    for _ in range(30):  # said by a process of its own, just after the terminal's
+        if len(TOLD) >= 2:
+            break
+        time.sleep(0.1)
     told = [x for x in TOLD if x["session"] == "close"]
     check("the bridge is told, with the agent and folder",
           told and told[0]["event"] == "TerminalClosed" and told[0]["token"] == "tok"
           and told[0]["payload"] == {"agent": "claude", "folder": "/work/My Proj"} and told[0]["alive_then"], TOLD)
 
+    print("--- the terminal is called after the agent, not Python or tmux")
+    for agent in ("claude", "codex", "agy"):
+        start("n-" + agent)
+        t.set_agent("n-" + agent, agent)
+        pid, fd = terminal("n-" + agent)
+        check(f"{agent}: the program in front is called {agent}", front(fd) in (agent, f"{agent}: client"), front(fd))  # Linux: tmux adds the rest
+        t.kill("n-" + agent)
+        wait_gone(pid); os.close(fd)
+    copy = os.path.join(os.environ["AGENTBRIDGE_HOME"], "names", "claude")
+    os.unlink(copy); open(copy, "w").write("old")
+    check("an outdated copy is renewed", t._named("claude") == copy and
+          subprocess.run([copy, "-V"], capture_output=True, text=True).stdout.startswith("tmux"))
+    real, t.TMUX_BIN = t.TMUX_BIN, "/nonexistent/tmux"
+    check("no copy possible: tmux itself", t._named("claude") == t.TMUX_BIN)
+    t.TMUX_BIN = real
+
     print("--- Ctrl+B then D leaves it running")
     start("detach")
     pid, fd = terminal("detach")
     time.sleep(0.5)
-    os.write(fd, b"\x02d")
     n_told = len(TOLD)
-    check("detach returns to the shell", wait_gone(pid), pid)
-    time.sleep(0.5)
+    os.write(fd, b"\x02d")
+    check("detach returns to the shell", wait_gone(pid, fd=fd), pid)
+    time.sleep(1.2)
     check("after a detach the session keeps running (for the phone)", alive("detach"))
     os.close(fd)
     time.sleep(0.5)
@@ -149,8 +194,22 @@ try:
     start("exits")
     pid, fd = terminal("exits")
     t.kill("exits")
-    check("the terminal returns when the session ends", wait_gone(pid), pid)
+    n_told = len(TOLD)
+    check("the terminal returns when the session ends", wait_gone(pid, fd=fd), pid)
+    time.sleep(1)
+    check("and the bridge is not told of a closed terminal", len(TOLD) == n_told, TOLD[n_told:])
     os.close(fd)
+
+
+try:
+    t.tmux("new-session", "-d", "-s", "keeper", "sleep 300")  # keeps the server up between cases
+    for SHELL in (True, False):
+        print("===== " + ("typed in a shell" if SHELL else "the terminal runs agb itself"))
+        cases()
+        for name in t.names():
+            t.kill(name)
+        time.sleep(1)
+        TOLD.clear()
 finally:
     t.tmux("kill-server")
 
