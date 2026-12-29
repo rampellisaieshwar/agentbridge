@@ -410,6 +410,31 @@ def style_all(bridge_on, click_command=None):
 APART_LABEL = "com.agentbridge.sessions"
 
 
+def _helper():
+    """macOS: the program inside AgentBridge.app in the data folder (copied there: that path stays the
+    same over upgrades, and so do the permissions people gave it), or None. See mac/helper.c."""
+    import filecmp
+    from .. import config
+    source = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mac", "AgentBridge.app")
+    app = os.path.join(config.HOME, "AgentBridge.app")
+    inside = [os.path.join("Contents", *x) for x in (("Info.plist",), ("_CodeSignature", "CodeResources"),
+                                                     ("MacOS", "AgentBridge"))]
+    program = os.path.join(app, inside[-1])
+    try:
+        if not all(os.path.exists(os.path.join(app, x)) and
+                   filecmp.cmp(os.path.join(source, x), os.path.join(app, x), shallow=False) for x in inside):
+            for x in inside:
+                target = os.path.join(app, x)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(os.path.join(source, x), target + ".new")
+                os.chmod(target + ".new", 0o755 if target == program else 0o644)
+                os.replace(target + ".new", target)  # a new file: a running helper keeps its old one
+        ok = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], capture_output=True, timeout=10)
+        return program if ok.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _start_apart(args, name):
     """macOS: when this session starts the tmux server, have launchd start it. True if it did.
 
@@ -418,8 +443,12 @@ def _start_apart(args, name):
     quitting it there kills all of that: the server, and with it every session, also those of other
     terminals. A server launchd starts belongs to no app. It gets this process's environment and
     limits, as if started here. Any failure (no GUI login, say over ssh): the caller starts it itself.
-    The cost: the editor's folder permissions no longer count, so macOS asks once whether tmux may
-    open Desktop, Documents or Downloads. AB_SERVER_APART=0 starts the server the old way."""
+
+    But macOS refuses the local network to a program of no app, without asking ("No route to host").
+    So launchd starts AgentBridge.app (mac/helper.c), and that starts the server and stays until the
+    server ends. The editor's permissions do not count for it: macOS asks once whether AgentBridge may
+    reach the local network, and open Desktop, Documents or Downloads.
+    AB_SERVER_APART=0 starts the server the old way."""
     if sys.platform != "darwin" or os.environ.get("AB_SERVER_APART") == "0" or tmux("list-sessions").returncode == 0:
         return False
     import plistlib
@@ -428,7 +457,9 @@ def _start_apart(args, name):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     env = {k: v for k, v in os.environ.items()
            if k not in ("TMUX", "TMUX_PANE") and not re.search(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]", k + v)}
-    job = {"Label": f"{APART_LABEL}.{os.getpid()}", "ProgramArguments": [TMUX_BIN, *args],
+    label = f"{APART_LABEL}.{os.getpid()}"
+    helper = _helper()
+    job = {"Label": label, "ProgramArguments": [*([helper, label] if helper else []), TMUX_BIN, *args],
            "RunAtLoad": True, "AbandonProcessGroup": True, "ProcessType": "Interactive",
            "EnvironmentVariables": env}
     if soft != resource.RLIM_INFINITY:
@@ -437,6 +468,7 @@ def _start_apart(args, name):
         job["HardResourceLimits"] = {"NumberOfFiles": hard}
     domain = f"gui/{os.getuid()}"
     folder = tempfile.mkdtemp(prefix="agentbridge-")  # 0700: the environment may hold keys
+    started = False
     try:
         path = os.path.join(folder, "sessions.plist")
         with open(path, "wb") as f:
@@ -444,18 +476,35 @@ def _start_apart(args, name):
         if subprocess.run(["/bin/launchctl", "bootstrap", domain, path], capture_output=True, timeout=10).returncode:
             return False
         for _ in range(100):
-            if alive(name):
-                return True
+            started = alive(name)
+            if started:
+                break
             time.sleep(0.05)
-        return False
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        return alive(name)
+        started = alive(name)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
-        try:  # the job is done; the server it started is a daemon of its own and stays
-            subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{job['Label']}"], capture_output=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        if not (started and helper):  # the helper stays with its server, and removes the job itself
+            try:  # the job is done; a server it started is a daemon of its own and stays
+                subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return started
+
+
+def owner():
+    """macOS: the program whose permissions count for the running sessions (its path), or None."""
+    import ctypes
+    r = tmux("display-message", "-p", "#{pid}")
+    if sys.platform != "darwin" or r.returncode or not r.stdout.strip().isdigit():
+        return None
+    try:
+        pid = ctypes.CDLL(None).responsibility_get_pid_responsible_for_pid(int(r.stdout))
+        path = ctypes.create_string_buffer(4096)
+        found = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, path, len(path))
+        return os.fsdecode(path.value) if found > 0 else None
+    except (OSError, AttributeError):  # not a public function: it may go away
+        return None
 
 
 def new_session(name, directory, env, command, columns=120, lines=40):

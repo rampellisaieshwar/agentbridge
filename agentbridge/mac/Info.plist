@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>io.github.rampellisaieshwar.agentbridge</string>
+	<key>CFBundleName</key><string>AgentBridge</string>
+	<key>CFBundleDisplayName</key><string>AgentBridge</string>
+	<key>CFBundleExecutable</key><string>AgentBridge</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>LSMinimumSystemVersion</key><string>11.0</string>
+	<key>LSUIElement</key><true/>
+	<key>NSLocalNetworkUsageDescription</key><string>So that your agents can reach devices on your network, such as a phone or a development server.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>So that your agents can work on projects in this folder.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>So that your agents can work on projects in this folder.</string>
+	<key>NSDesktopFolderUsageDescription</key><string>So that your agents can work on projects in this folder.</string>
+	<key>NSMicrophoneUsageDescription</key><string>For agents with voice input.</string>
+	<key>NSAppleEventsUsageDescription</key><string>So that your agents can control other apps when you ask them to.</string>
+</dict>
+</plist>

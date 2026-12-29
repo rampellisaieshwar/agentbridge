@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentbridge-tg"  # PyPI name ("agentbridge" is taken); commands stay agentbridge / agb
-version = "0.4.12"
+version = "0.4.13"
 description = "Reach Claude Code, Codex and agy sessions on your Mac, Linux computer or Windows PC from Telegram"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,3 +23,6 @@ agentbridge-hook = "agentbridge.hook:entry"
 
 [tool.setuptools]
 packages = ["agentbridge", "agentbridge.drivers"]
+
+[tool.setuptools.package-data]
+agentbridge = ["mac/*", "mac/AgentBridge.app/Contents/Info.plist", "mac/AgentBridge.app/Contents/MacOS/AgentBridge", "mac/AgentBridge.app/Contents/_CodeSignature/CodeResources"]

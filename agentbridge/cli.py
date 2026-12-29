@@ -1179,6 +1179,9 @@ def cmd_doctor(_):
             used = re.search(r"'([^']*)' click", keys)
             line("WARN", "Bar clicks", f"go to {used[1] if used else 'another copy'}, not {mine}: "
                  "start a session with this copy (agb claude) to fix")
+        if sys.platform == "darwin" and os.path.basename(tmux_driver.owner() or "") == "tmux":
+            line("WARN", "Local network", "macOS blocks it for the open sessions (\"No route to host\"), which an "
+                 "older version started: end them all, then start them again")
     elif sys.platform == "win32":
         from .drivers import winhost
         host = winhost._binary()

@@ -11,6 +11,7 @@ if subprocess.run(["launchctl", "print", f"gui/{os.getuid()}"], capture_output=T
 os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="ab-apart-")  # before anything runs tmux
 for key in ("TMUX", "AB_SERVER_APART"):
     os.environ.pop(key, None)
+os.environ["AGENTBRIDGE_HOME"] = tempfile.mkdtemp(prefix="ab-apart-home-")  # AgentBridge.app goes here
 os.environ["AB_APART_TEST"] = "kept <&> \u00e9"
 sys.path.insert(0, ROOT)
 from agentbridge.drivers import tmux as t
@@ -38,6 +39,14 @@ def jobs():
             if f"{t.APART_LABEL}.{os.getpid()}" in x]
 
 
+def gone():
+    for _ in range(50):
+        if not jobs():
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def shown(name, text):
     for _ in range(40):
         if text in t.capture(name):
@@ -57,12 +66,26 @@ try:
     limit = subprocess.run(["/bin/sh", "-c", "ulimit -n"], capture_output=True, text=True).stdout.strip()
     check("with this environment, the session's own, its folder and the open-file limit",
           shown("one", f"{os.environ['AB_APART_TEST']}|mine|/usr/bin|{limit}|"), t.capture("one"))
-    check("no launchd job is left behind", not jobs(), jobs())
-    check("the server outlives that job", t.alive("one"))
+    app = os.path.join(os.path.realpath(os.environ["AGENTBRIDGE_HOME"]), "AgentBridge.app")
+    check("AgentBridge.app owns the sessions, so macOS can ask about the local network",
+          (t.owner() or "").startswith(app + "/"), t.owner())
+    check("it stays with the server", len(jobs()) == 1, jobs())
     error = t.new_session("two", "/usr/bin", {}, ["/bin/sleep", "300"])
     check("the next session uses the same server", error is None and server() == first, error)
     pane = t.tmux("display-message", "-p", "-t", t.pane("two"), "#{pane_pid}").stdout.strip()
     check("and is outside this app too", coalition(pane) not in (None, here), coalition(pane))
+    t.tmux("kill-server")
+    check("and leaves with it: no launchd job is left behind", gone(), jobs())
+    program = t._helper()
+    with open(program, "ab") as f:
+        f.write(b"x")
+    check("a damaged AgentBridge.app is replaced", t._helper() == program and
+          subprocess.run(["codesign", "--verify", "--strict", app], capture_output=True).returncode == 0)
+    helper, t._helper = t._helper, lambda: None
+    error = t.new_session("bare", "/usr/bin", {}, ["/bin/sleep", "300"])
+    check("without AgentBridge.app: still apart, no job left", error is None and coalition(server()) not in (None, here)
+          and gone(), (error, jobs()))
+    t._helper = helper
     t.tmux("kill-server"); time.sleep(0.5)
     os.environ["AB_SERVER_APART"] = "0"
     error = t.new_session("old", "/usr/bin", {}, ["/bin/sleep", "300"])
