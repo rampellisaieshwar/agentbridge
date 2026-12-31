@@ -176,6 +176,10 @@ def _name(path):
 
 def approval_parts(who, tool, tool_input):
     """(question, path or "", what would happen) for a permission request."""
+    if tool == "MacApp":  # the assistant on the Mac's screen (/mac)
+        lines = [f"{label}: {tool_input[key]}" for key, label in
+                 (("app", "In"), ("it typed", "Typed"), ("you said", "You asked")) if tool_input.get(key)]
+        return f"{tool_input.get('do') or 'Do this'}?", "", _fit("\n".join(lines))
     path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
     if tool_input.get("command"):
         command = tool_input["command"]

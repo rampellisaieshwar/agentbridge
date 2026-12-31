@@ -26,7 +26,7 @@ import time
 import httpx
 from .httpserver import App, HTTPException, JSONResponse, PlainTextResponse, Request, serve as http_serve
 
-from . import __version__, config, live, outfiles, policy, tgui, update
+from . import __version__, config, live, macapp, outfiles, policy, tgui, update
 from .drivers import terminal as tmuxctl
 from .drivers.screen import trust_step
 
@@ -243,6 +243,13 @@ def say_doc(filename, text, caption):
     WAKE.set()
 
 
+def say_shot(path, caption):
+    """Queue one picture of the screen (/mac). The file is deleted once it is sent."""
+    DB.execute("insert into outbox(body, kind, filename, caption, created) values(?,?,?,?,?)",
+               (path, "shot", "screen.jpg", caption, time.time()))
+    WAKE.set()
+
+
 def describe(tool, tool_input):
     if tool_input.get("command"):  # Bash, PowerShell, ...: show the command, not the raw JSON
         return tool_input["command"]
@@ -378,7 +385,25 @@ async def send_file(client, row):
     return r, None
 
 
+async def send_shot(client, row):
+    try:
+        with open(row["body"], "rb") as f:
+            data = f.read()
+    except OSError:
+        return httpx.Response(400), None
+    r = await client.post(tg_url("sendPhoto"), timeout=FILE_TIMEOUT,
+                          data={"chat_id": tg_chat(), "caption": HEADER.sub(r"▸ \1 · ", row["caption"]),
+                                "disable_notification": "true"}, files={"photo": ("screen.jpg", data)})
+    if r.status_code < 300:
+        remember_message(r, macapp.NAME)
+    if r.status_code < 300 or r.status_code == 400:
+        os.remove(row["body"])
+    return r, 5 if r.status_code == 429 else None
+
+
 async def send_telegram(client, row):
+    if row["kind"] == "shot":
+        return await send_shot(client, row)
     if row["kind"] == "file":
         return await send_file(client, row)
     if row["kind"] == "doc":
@@ -956,12 +981,28 @@ def plain_citations(text):
     return CITATION.sub(lambda m: re.split(r"[/\\]", m.group(1).rstrip("/\\"))[-1] or m.group(1), text)
 
 
+@hook_app.post("/mac/next")
+async def mac_next(request: Request):
+    if not hmac.compare_digest(request.headers.get("x-ab-hook", ""), HOOK_TOKEN):
+        raise HTTPException(403)
+    return await MAC.next(request, (await request.json()).get("running"))
+
+
+@hook_app.post("/mac/done")
+async def mac_done(request: Request):
+    if not hmac.compare_digest(request.headers.get("x-ab-hook", ""), HOOK_TOKEN):
+        raise HTTPException(403)
+    return MAC.done(await request.json())
+
+
 @hook_app.post("/hook")
 async def hook(request: Request):
     if not hmac.compare_digest(request.headers.get("x-ab-hook", ""), HOOK_TOKEN):
         raise HTTPException(403)
     data = await request.json()
     session, event, payload = data["session"], data["event"], data.get("payload") or {}
+    if session == macapp.NAME and event == "PermissionRequest" and payload.get("tool_name") == macapp.TOOL:
+        return await wait_for_approval(request, session, payload)  # the app's own question, not a session's
     if isinstance(payload.get("last_assistant_message"), str):
         payload["last_assistant_message"] = plain_citations(payload["last_assistant_message"])
     now = time.time()
@@ -1304,6 +1345,19 @@ async def delete_pin_message(client, message):
     return False
 
 
+MAC = macapp.MacApp(lambda *a, **k: say(*a, **k), lambda *a: note(*a), lambda *a: say_shot(*a),
+                    os.path.join(RUN_DIR, "mac"))
+
+
+def mac_command(rest):
+    if TRANSPORT != "telegram":
+        return say("/mac works on Telegram only.")
+    waits = MAC.command(rest, pin_blocked)
+    if waits:
+        PIN_WAIT.clear()
+        PIN_WAIT.update(mac=waits, t=time.time())
+
+
 async def take_pin(client, message, text):
     """Handle a message while waiting for the PIN, or a PIN sent by mistake. True = consumed."""
     waiting = PIN_WAIT and time.time() - PIN_WAIT.get("t", 0) < 120
@@ -1332,6 +1386,10 @@ async def take_pin(client, message, text):
         log.warning("wrong unlock PIN (%s)", fails)
         return True
     kv_set("pin_fails", "0")
+    if wait.get("mac"):
+        log.warning("the Mac assistant unlocked from the phone by PIN")
+        MAC.unlock(wait["mac"])
+        return True
     if wait.get("update"):
         log.warning("update from the phone approved by PIN")
         asyncio.create_task(do_update(wait["update"]))
@@ -2019,6 +2077,9 @@ Any other text goes to the active session when idle.
 Sent while it is busy: Claude puts it in its own queue (button: Stop & do this now);
 other agents: buttons to Queue, Stop & send or Cancel.
 Reply to a [name] message to talk to that session."""
+if macapp.here():
+    HELP = HELP.replace("/board  re-pin the live sessions board\n", "/board  re-pin the live sessions board\n"
+                        "/mac <what to do>  the Vanilla app does it on the Mac's screen (PIN; beta)\n")
 
 
 HELP_SHORT = """Just type: it goes to your active session.
@@ -2470,6 +2531,12 @@ async def handle_text(text, target=None):
         kv_set("board_text", "")
         asyncio.create_task(fresh_board())
         return note("Board refreshed and pinned.")
+    if command == "/mac":
+        return mac_command(rest)
+    if command == "/lock" and rest.lower() in (macapp.NAME, "all") and MAC.lock():
+        say(f"[{macapp.NAME}] 🔒 Locked.")
+        if rest.lower() == macapp.NAME:
+            return
     if command in ("/unlock", "/lock"):
         return say(unlock_command(command, rest.lower()))
     if command in ("/watch", "/unwatch", "/watching"):
@@ -2617,7 +2684,7 @@ def busy_somewhere():
     """Something a bridge restart would cut off. Sessions keep running through a restart (they live
     in tmux / abhost); what is lost is what the bridge holds: a phone turn it is waiting on (its
     working line), an approval or question waiting for the phone, a message held for a busy agent."""
-    if WORKING or QUIZZES or HELD or PIN_WAIT:
+    if WORKING or QUIZZES or HELD or PIN_WAIT or MAC.job:
         return True
     return bool(DB.execute("select 1 from approvals where status='pending'").fetchone())
 
@@ -2751,7 +2818,8 @@ PAIR = {"code": None, "fails": 0}
 STALE = {"count": 0}
 # The menu shows the everyday ones; every other command still works typed (/help all).
 TG_COMMANDS = [("list", "your sessions"), ("new", "start a session"), ("resume", "continue a past conversation"),
-               ("stop", "interrupt the agent"), ("log", "see its terminal"), ("help", "how this works")]
+               ("stop", "interrupt the agent"), ("log", "see its terminal"), *([("mac", "do something on the Mac's screen")] if macapp.here() else []),
+               ("help", "how this works")]
 
 
 def pair_code_path():
@@ -2837,6 +2905,8 @@ async def handle_tg_callback(client, q):
         return say(HELP)
     if action == "st" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", arg):
         return await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=stop_tap(arg))
+    if action == "mac" and arg == "stop":
+        return await tg_call(client, "answerCallbackQuery", callback_query_id=q["id"], text=MAC.stop())
     lm = re.fullmatch(r"(all|open|use|watch|stop|log|end|auto|manual):(-|[a-z0-9][a-z0-9_-]{0,30})", arg) if action == "l" else None
     if lm:
         return await panel_tap(client, paired, q, lm[1], lm[2])
@@ -3328,6 +3398,10 @@ async def handle_tg_update(client, update):
     if edited:
         return await take_edit(client, message)
     target = session_of_reply(message.get("reply_to_message") or {})
+    twin = target == macapp.NAME and macapp.NAME in tmuxctl.names()  # a session of that name
+    for_mac = target == macapp.NAME and macapp.here() and not text.startswith("/") and (MAC.connected() or not twin)
+    if for_mac and (not text or attachment_of(message)):
+        return say(f"[{macapp.NAME}] Only typed messages work here for now. Nothing was done.")
     if message.get("voice") or message.get("audio"):
         return await take_voice(client, message, target)
     if attachment_of(message):
@@ -3339,6 +3413,11 @@ async def handle_tg_update(client, update):
         text = "/help"
     if await take_pin(client, message, text):
         return
+    if for_mac:
+        if twin:  # never guess between the two
+            return say("You also have a session called mac. Start with /mac for the Mac's screen, "
+                       "or /use mac and then type for the session. Nothing was sent.")
+        return mac_command(text)
     if take_folder_name(text):
         return
     if take_typed_answer(text):
@@ -3494,6 +3573,7 @@ def setup():
     # A hook waiting on an old process lost its connection, so its prompt is back at the terminal.
     DB.execute("update approvals set status='orphaned' where status='pending'")
     purge_history()
+    MAC.tidy()
     for folder, _, files in os.walk(os.path.join(RUN_DIR, "inbox")):
         for name in files:  # files from the phone are kept for a week
             path = os.path.join(folder, name)

@@ -135,6 +135,7 @@ Send these in the paired Telegram chat (also shown by `/help`):
 | `/use <name>` | Pick the active session. |
 | `/end [name]` (or `/exit`) | Close a session: the agent quits and its terminal closes. Asks first with **End** / **Keep** buttons; the conversation can be resumed at the computer (`claude --resume`, `codex resume`). |
 | `/watch <name>\|all` / `/unwatch <name>\|all` | Forward replies from Mac-started turns for a session (or all); `/watching` shows the list. |
+| `/mac <what to do>` | macOS only, beta: [Vanilla](https://github.com/rampellisaieshwar/vanilla) does it on the Mac's screen. See [below](#the-macs-screen-with-vanilla-beta). |
 | `/unlock <name> [min]` / `/lock <name>\|all` | Temporarily relax the block list for a session with your PIN (default 15 min, max 60 min). |
 | `/board` | Refresh and re-pin the live sessions board. |
 | `/status` | Show the active session's state, mode, and last hook event. |
@@ -159,6 +160,16 @@ Any other plain text is sent to the active session when idle, or reply to a sess
 - **Watch mode**: quiet by default. Replies to phone-started turns, approvals, and questions always arrive; `/watch` also forwards replies, notifications, and session-end notices from turns started at the Mac.
 - **Codex hooks**: Codex runs AgentBridge's hooks only once you trust them (answer **Trust all** when it asks, or `/hooks` in the session). If a session never reports back after a phone message, the bot says so with that fix instead of staying silent.
 - **Pinned board**: a single pinned message listing shared sessions (state, agent, watch icon, unlock status), edited in place every 10 seconds when anything changes.
+
+## The Mac's screen, with Vanilla (beta)
+
+[Vanilla](https://rampellisaieshwar.github.io/vanilla/) is a free voice assistant for the Mac that clicks and types for you. With version 0.2.0 or newer on the same Mac you can use it from your phone:
+
+1. In Vanilla's menu, turn on **Take work from my phone (/mac)**. It is off until you do.
+2. In Telegram, send `/mac open Brave and check my messages`. AgentBridge asks for your PIN, then `/mac` stays open for 15 minutes (`/mac lock` ends it).
+3. The answer comes back to the chat, with a picture of the screen if Vanilla looked at it. Before it sends, deletes or buys anything it asks you with **Allow / Deny**. `/mac stop` stops it.
+
+Only messages that start with `/mac`, or replies to a `mac` message, go to Vanilla; everything else goes to your sessions as before. The Mac must be unlocked. The picture shows your whole screen and is sent through Telegram. AgentBridge opens no extra port for this: Vanilla asks the bridge on this Mac for work.
 
 ## Security model
 

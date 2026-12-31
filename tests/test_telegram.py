@@ -202,7 +202,7 @@ check("All commands shows the full list", expect("/unlock", start=n))
 check("/help all too", say_and_expect("/help all", "/watching"))
 cmds = sent("setMyCommands")[-1]["commands"]
 check("command menu has the everyday commands (no /topics: threads are gone)",
-      [c["command"] for c in cmds] == ["list", "new", "resume", "stop", "log", "help"], cmds)
+      [c["command"] for c in cmds] == ["list", "new", "resume", "stop", "log", *(["mac"] if sys.platform == "darwin" else []), "help"], cmds)
 check("/list@BotName handled", say_and_expect("/list@MyBot", "No sessions"))
 check("stale message refused", say_and_expect("/help", "Ignored 1 message older than 5", age=900))
 n = len(sent())
